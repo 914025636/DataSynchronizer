@@ -47,4 +47,30 @@ describe('market stream event contract', () => {
     expect(() => parseMarketEvent(['other', '{}'])).toThrow('missing payload');
     expect(() => parseMarketEvent(['payload', '{"eventType":"trade"}'])).toThrow('invalid common fields');
   });
+
+  it('rejects trade events with non-positive price or quantity values', () => {
+    const invalidTrade: TradeStreamEvent = {
+      schemaVersion: MARKET_STREAM_SCHEMA_VERSION,
+      eventType: 'trade',
+      exchange: 'binance',
+      symbol: 'BTC/USDT',
+      eventTime: 3000,
+      ingestedAt: 3001,
+      side: 'buy',
+      price: '0',
+      quantity: '0',
+      tradeId: 'trade-zero',
+    };
+
+    expect(() => parseMarketEvent(serializeMarketEvent(invalidTrade))).toThrow('invalid trade values');
+
+    const negativeTrade: TradeStreamEvent = {
+      ...invalidTrade,
+      price: '-1',
+      quantity: '2',
+      tradeId: 'trade-negative',
+    };
+
+    expect(() => parseMarketEvent(serializeMarketEvent(negativeTrade))).toThrow('invalid trade values');
+  });
 });

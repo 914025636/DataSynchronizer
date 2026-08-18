@@ -57,6 +57,37 @@ def fetch_orderbook_frames(client: Any, exchange: str, symbol: str, start_ms: in
     return tuple(frames)
 
 
+def insert_missing_trades(client: Any, trades: Sequence[Trade]) -> int:
+    if not trades:
+        return 0
+    exchange = trades[0].exchange
+    symbol = trades[0].symbol
+    if any(trade.exchange != exchange or trade.symbol != symbol for trade in trades):
+        raise ValueError("All repair trades must belong to the same exchange and symbol")
+
+    start_ms = min(trade.timestamp for trade in trades)
+    end_ms = max(trade.timestamp for trade in trades) + 1
+    existing = {trade.business_key: trade for trade in fetch_trades(client, exchange, symbol, start_ms, end_ms)}
+    pending: List[Trade] = []
+    for trade in trades:
+        stored = existing.get(trade.business_key)
+        if stored is None:
+            pending.append(trade)
+        elif stored.payload != trade.payload:
+            raise RuntimeError(f"QuestDB contains conflicting payload for trade id {trade.trade_id}")
+
+    table = quote_identifier(questdb_market_tables(exchange, symbol).trades_table)
+    for trade in pending:
+        _execute(
+            client,
+            f"INSERT INTO {table} (timestamp, exchange, symbol, trade_id, side, price, quantity) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s)",
+            (_utc_datetime(trade.timestamp), trade.exchange, trade.symbol, trade.trade_id, trade.side, trade.price, trade.quantity),
+        )
+    _commit(client)
+    return len(pending)
+
+
 def ensure_reconciliation_tables(client: Any) -> None:
     statements = [
         "CREATE TABLE IF NOT EXISTS trades_repair_staging ("

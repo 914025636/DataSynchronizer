@@ -72,6 +72,25 @@ if (-not (Test-DockerDaemon)) {
     }
 }
 
+# Docker Desktop 的 init 每次启动都会把 vm.max_map_count 重置回 262144，
+# QuestDB 大量 mmap 表文件需要更高上限，这里在每次启动栈时自动校正。
+$recommendedMaxMapCount = 1048576
+$previousErrorActionPreference = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+$currentMaxMapCount = (& wsl -d docker-desktop -u root sysctl -n vm.max_map_count 2>$null | Out-String).Trim()
+if ($currentMaxMapCount -match '^\d+$' -and [long]$currentMaxMapCount -lt $recommendedMaxMapCount) {
+    Write-Host "Raising WSL vm.max_map_count from $currentMaxMapCount to $recommendedMaxMapCount..."
+    & wsl -d docker-desktop -u root sysctl -w "vm.max_map_count=$recommendedMaxMapCount" 2>$null | Out-Null
+    $verifyMaxMapCount = (& wsl -d docker-desktop -u root sysctl -n vm.max_map_count 2>$null | Out-String).Trim()
+    if ($verifyMaxMapCount -ne "$recommendedMaxMapCount") {
+        Write-Warning "Failed to raise vm.max_map_count (current: $verifyMaxMapCount). QuestDB may hit mmap limits."
+    }
+    else {
+        Write-Host "vm.max_map_count is now $verifyMaxMapCount."
+    }
+}
+$ErrorActionPreference = $previousErrorActionPreference
+
 Push-Location $projectDirectory
 try {
     Write-Host 'Starting the QuestDB Compose service...'

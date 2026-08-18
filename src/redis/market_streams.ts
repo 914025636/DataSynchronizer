@@ -45,6 +45,10 @@ function isPriceLevel(value: unknown): value is [number, number] {
   return Array.isArray(value) && value.length === 2 && isNumber(value[0]) && isNumber(value[1]);
 }
 
+function isPositiveNumberString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value)) && Number(value) > 0;
+}
+
 function hasCommonFields(value: { [key: string]: unknown }): boolean {
   return (
     typeof value.exchange === 'string' &&
@@ -74,11 +78,16 @@ export function parseMarketEvent(fields: string[]): MarketStreamEvent {
     event.eventType === 'trade' &&
     event.schemaVersion === MARKET_STREAM_SCHEMA_VERSION &&
     typeof event.side === 'string' &&
-    typeof event.price === 'string' &&
-    typeof event.quantity === 'string' &&
-    typeof event.tradeId === 'string'
+    isPositiveNumberString(event.price) &&
+    isPositiveNumberString(event.quantity) &&
+    typeof event.tradeId === 'string' &&
+    event.tradeId.trim() !== ''
   ) {
     return event as TradeStreamEvent;
+  }
+
+  if (event.eventType === 'trade') {
+    throw new Error('Redis stream payload has invalid trade values');
   }
 
   if (

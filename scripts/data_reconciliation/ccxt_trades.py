@@ -92,9 +92,11 @@ def fetch_trade_window(
                     raise TradeFetchError(f"Conflicting source payload for trade id {trade.trade_id}")
                 seen[trade.business_key] = trade
 
-        if any(trade.timestamp >= end_ms for trade in normalized):
-            source_complete = policy.historical_since_supported
-            reason = "end_boundary_observed" if source_complete else "exchange_only_exposes_recent_trades"
+        end_boundary_observed = any(trade.timestamp >= end_ms for trade in normalized)
+        start_boundary_observed = bool(normalized) and normalized[0].timestamp <= start_ms
+        if end_boundary_observed:
+            source_complete = policy.historical_since_supported or start_boundary_observed
+            reason = "window_boundaries_observed" if source_complete else "exchange_only_exposes_recent_trades"
             break
         if not normalized:
             if pages > 1 and policy.historical_since_supported:

@@ -280,6 +280,16 @@ export const QuestDBWriter = {
     timestamp: number,
   ): Promise<void> => {
     try {
+      const parsedPrice = Number(price);
+      const parsedQuantity = Number(quantity);
+
+      if (!Number.isFinite(parsedPrice) || parsedPrice <= 0) {
+        throw new Error(`QuestDB writeTrade received invalid price for ${exchange}/${symbol}: ${price}`);
+      }
+      if (!Number.isFinite(parsedQuantity) || parsedQuantity <= 0) {
+        throw new Error(`QuestDB writeTrade received invalid quantity for ${exchange}/${symbol}: ${quantity}`);
+      }
+
       const tables = questdbMarketTables(exchange, symbol);
       if (!tradeId || tradeId === 'undefined') throw new Error('Trade ID is required for idempotent ingestion');
       await ensureTable(tables.tradesTable, 'trade');
@@ -291,8 +301,8 @@ export const QuestDBWriter = {
           .symbol('exchange', exchange)
           .symbol('symbol', symbol)
           .symbol('side', side)
-          .floatColumn('price', parseFloat(price))
-          .floatColumn('quantity', parseFloat(quantity))
+          .floatColumn('price', parsedPrice)
+          .floatColumn('quantity', parsedQuantity)
           .stringColumn('trade_id', tradeId)
           .at(timestamp, 'ms');
         if (shouldRegister) registeredMarkets.add(tables.marketKey);
