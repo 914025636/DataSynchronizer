@@ -44,10 +44,22 @@ if ($questProcess -and $questProcess.CommandLine -match '(?i)(?:\s-d\s|--dir[= ]
     $activeData = ''
 }
 $portIsBusy = Test-LocalPort $httpPort -or (Test-LocalPort $ilpPort) -or (Test-LocalPort $pgPort)
-if ($portIsBusy -and -not $activeData -and -not $QuestDBDataDir -and -not $env:QUESTDB_DATA_DIR) {
-    throw 'A QuestDB port is already in use, and its database directory cannot be identified. Set QUESTDB_DATA_DIR to the intended existing QuestDB data directory before retrying.'
+$questSqlHealthy = $false
+if ($portIsBusy -and (Test-LocalPort $httpPort)) {
+    try {
+        $health = Invoke-RestMethod -TimeoutSec 5 -Uri "http://127.0.0.1:$httpPort/exec?query=select%201"
+        $questSqlHealthy = $health.query -eq 'select 1' -and $health.dataset[0][0] -eq 1
+    } catch {
+        $questSqlHealthy = $false
+    }
 }
-if ($QuestDBDataDir) {
+if ($portIsBusy -and -not $questSqlHealthy) {
+    throw "QuestDB ports are occupied but SQL health check failed; refusing to start another instance. Check the existing server on 127.0.0.1:$httpPort."
+}
+$reuseHealthyQuest = $portIsBusy -and $questSqlHealthy
+if ($reuseHealthyQuest) {
+    $questData = $null
+} elseif ($QuestDBDataDir) {
     $questData = $QuestDBDataDir
 } elseif ($env:QUESTDB_DATA_DIR) {
     $questData = $env:QUESTDB_DATA_DIR
@@ -73,11 +85,13 @@ if ($QuestDBDataDir) {
         if ($LASTEXITCODE -ge 8) { throw "QuestDB data copy failed (robocopy exit $LASTEXITCODE); the original data is unchanged: $repoData" }
     }
 }
-$questData = [IO.Path]::GetFullPath($questData)
-New-Item -ItemType Directory -Force -Path $questData | Out-Null
-if ((Test-Path (Join-Path $questData 'db\.data_id')) -and -not (Test-LocalPort $pgPort)) {
+if (-not $reuseHealthyQuest) {
+    $questData = [IO.Path]::GetFullPath($questData)
+    New-Item -ItemType Directory -Force -Path $questData | Out-Null
+}
+if (-not $reuseHealthyQuest -and (Test-Path (Join-Path $questData 'db\.data_id')) -and -not (Test-LocalPort $pgPort)) {
     Write-Host "Using existing QuestDB data: $questData"
-} elseif (-not (Test-Path (Join-Path $questData 'db\.data_id'))) {
+} elseif (-not $reuseHealthyQuest -and -not (Test-Path (Join-Path $questData 'db\.data_id'))) {
     $canonicalNewData = [IO.Path]::GetFullPath((Join-Path $data 'questdb'))
     if ($questData -eq $canonicalNewData -and (Test-Path (Join-Path $PSScriptRoot 'qdbroot\conf\server.conf'))) {
         $targetQuestConfig = Join-Path $questData 'conf\server.conf'
@@ -93,7 +107,7 @@ if ((Test-Path (Join-Path $questData 'db\.data_id')) -and -not (Test-LocalPort $
 
 $questConfigSource = Join-Path $PSScriptRoot 'qdbroot\conf\server.conf'
 $questConfigTarget = Join-Path $questData 'conf\server.conf'
-if ((Test-Path $questConfigSource) -and (Test-Path (Join-Path $questData 'db\.data_id'))) {
+if (-not $reuseHealthyQuest -and (Test-Path $questConfigSource) -and (Test-Path (Join-Path $questData 'db\.data_id'))) {
     Write-Host "Keeping existing QuestDB data and config unchanged: $questData"
 }
 
@@ -182,12 +196,13 @@ CREATE DATABASE IF NOT EXISTS ``$exchangeDbSql`` CHARACTER SET utf8mb4;
 "@
     $setupProcess = [Diagnostics.Process]::new()
     $setupProcess.StartInfo.FileName = $mysqlClient
-    $setupProcess.StartInfo.Arguments = "--protocol=TCP --host=127.0.0.1 --port=$mysqlPort --user=$mysqlUser --skip-password --batch"
+    $setupProcess.StartInfo.Arguments = "--protocol=TCP --host=127.0.0.1 --port=$mysqlPort --user=$mysqlUser --batch"
     $setupProcess.StartInfo.UseShellExecute = $false
     $setupProcess.StartInfo.CreateNoWindow = $true
     $setupProcess.StartInfo.RedirectStandardInput = $true
     $setupProcess.StartInfo.RedirectStandardOutput = $true
     $setupProcess.StartInfo.RedirectStandardError = $true
+    $setupProcess.StartInfo.EnvironmentVariables['MYSQL_PWD'] = $mysqlPassword
     if (-not $setupProcess.Start()) { throw 'Could not start the local MySQL initialization client.' }
     $setupProcess.StandardInput.WriteLine($mysqlSql)
     $setupProcess.StandardInput.Close()
@@ -252,7 +267,11 @@ $redisPing = & $redisCli @redisPingArgs PING 2>&1
 if ($LASTEXITCODE -ne 0 -or ($redisPing -join '') -ne 'PONG') { throw "Redis health check failed: $redisPing" }
 Write-Host "[Redis] PING passed on 127.0.0.1:$redisPort (PID $redisPid)"
 
-if (-not $questProcess) {
+if ($reuseHealthyQuest) {
+    Write-Host "[QuestDB] reusing healthy existing instance on 127.0.0.1:$httpPort; data directory left untouched"
+} elseif ($questProcess) {
+    Write-Host "[QuestDB] already running (PID $($questProcess.ProcessId)) with data directory $questData"
+} else {
     $questExe = Join-Path $questdb 'bin\questdb.exe'
     $questJava = Join-Path $questdb 'bin\java.exe'
     $svcStatus = Get-Service -Name QuestDB -ErrorAction SilentlyContinue
@@ -263,8 +282,6 @@ if (-not $questProcess) {
     $startResult = & $questExe start -d $questData -j $questJava 2>&1 | Out-String
     if ($LASTEXITCODE -ne 0) { throw "QuestDB service start failed: $startResult" }
     Save-LocalProcessManifest 'questdb' 0 $questExe $httpPort
-} else {
-    Write-Host "[QuestDB] already running (PID $($questProcess.ProcessId)) with data directory $questData"
 }
 foreach ($port in @($httpPort, $ilpPort, $pgPort)) {
     if (-not (Wait-LocalPort -Port $port -TimeoutSeconds $ServiceTimeoutSeconds)) {

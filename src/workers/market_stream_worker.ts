@@ -8,6 +8,7 @@ import {
   StreamGroupHealth,
 } from '../redis/market_stream_client';
 import { MARKET_STREAMS, parseMarketEvent, RedisStreamEntry } from '../redis/market_streams';
+import { DataQualityMonitor } from '../utils/data_quality_monitor';
 
 const warningLag = Number(process.env.REDIS_STREAM_WARNING_LAG || 10000);
 const errorLag = Number(process.env.REDIS_STREAM_ERROR_LAG || 50000);
@@ -37,6 +38,7 @@ type ParsedEntry = {
   stream: string;
   id: string;
   event: ReturnType<typeof parseMarketEvent>;
+  entry: RedisStreamEntry;
 };
 
 function streamIdTime(id: string): number {
@@ -61,16 +63,27 @@ export class MarketStreamWorker {
 
   private lastAlertTimes = new Map<string, number>();
 
+  private qualityMonitor: DataQualityMonitor;
+
   constructor(options: StreamWorkerOptions = {}) {
     this.consumer = options.consumer || process.env.REDIS_MARKET_STREAM_CONSUMER || `worker-${process.pid}`;
     this.group = options.group || MARKET_STREAM_GROUP;
     this.streams = options.streams || [MARKET_STREAMS.trades, MARKET_STREAMS.orderbook];
     this.client = options.client || new MarketStreamConsumer();
+    this.qualityMonitor = new DataQualityMonitor({
+      enableValidation: process.env.DATA_QUALITY_VALIDATION !== 'false',
+      enableConsistencyChecks: process.env.DATA_QUALITY_CONSISTENCY !== 'false',
+      enableCompletenessChecks: process.env.DATA_QUALITY_COMPLETENESS !== 'false',
+      enableAnomalyDetection: process.env.DATA_QUALITY_ANOMALY !== 'false',
+      logInterval: Number(process.env.DATA_QUALITY_LOG_INTERVAL || 60000),
+      failureThreshold: Number(process.env.DATA_QUALITY_FAILURE_THRESHOLD || 0.01),
+    });
   }
 
   async start(): Promise<void> {
     if (this.running) return;
     this.running = true;
+    this.qualityMonitor.start();
     await Promise.all(this.streams.map((stream) => this.client.ensureGroup(stream, this.group)));
     this.monitorTimer = setInterval(() => {
       this.checkBacklog().catch((error: unknown) => logger.error('Redis stream backlog check failed', error));
@@ -97,6 +110,7 @@ export class MarketStreamWorker {
     this.running = false;
     if (this.monitorTimer) clearInterval(this.monitorTimer);
     this.monitorTimer = null;
+    this.qualityMonitor.stop();
     await this.client.close();
     logger.info('QuestDB market stream worker stopped');
   }
@@ -104,12 +118,13 @@ export class MarketStreamWorker {
   private async process(results: { stream: string; entries: RedisStreamEntry[] }[]): Promise<void> {
     const acknowledged = new Map<string, string[]>();
     const parsed: ParsedEntry[] = [];
+    const qualityErrors: Array<{ stream: string; id: string; entry: RedisStreamEntry; reason: string }> = [];
 
     for (const result of results) {
       for (const entry of result.entries) {
         try {
           const event = parseMarketEvent(entry[1]);
-          parsed.push({ stream: result.stream, id: entry[0], event });
+          parsed.push({ stream: result.stream, id: entry[0], event, entry });
         } catch (error) {
           const reason = error instanceof Error ? error.message : String(error);
           logger.error(`QuestDB market event failed; leaving pending: stream=${result.stream} id=${entry[0]}`, error);
@@ -128,8 +143,52 @@ export class MarketStreamWorker {
     if (parsed.length === 0) return;
     parsed.sort((left, right) => left.event.eventTime - right.event.eventTime);
 
+    // Warnings are advisory; only error-level quality results block persistence.
+    const writable = parsed.filter(({ event, stream, id, entry }) => {
+      let validation;
+      if (event.eventType === 'trade') {
+        validation = this.qualityMonitor.validateTrade({
+          exchange: event.exchange,
+          symbol: event.symbol,
+          side: event.side,
+          price: event.price,
+          quantity: event.quantity,
+          tradeId: event.tradeId,
+          eventTime: event.eventTime,
+        });
+      } else {
+        validation = this.qualityMonitor.validateOrderbook({
+          exchange: event.exchange,
+          symbol: event.symbol,
+          asks: event.asks,
+          bids: event.bids,
+          eventTime: event.eventTime,
+          updateType: event.updateType,
+          sequence: event.sequence,
+        });
+      }
+
+      const errors = validation.results.filter((result) => !result.passed && result.severity === 'error');
+      if (errors.length > 0) {
+        const reason = `Quality check failed: ${errors.map((result) => `${result.checkName}: ${result.message}`).join('; ')}`;
+        logger.warn(`Data quality validation failed: stream=${stream} id=${id} errors=${reason}`);
+        qualityErrors.push({ stream, id, entry, reason });
+        return false;
+      }
+
+      if (validation.hasWarnings) {
+        const warnings = validation.results
+          .filter((r) => !r.passed && r.severity === 'warning')
+          .map((r) => `${r.checkName}: ${r.message}`)
+          .join('; ');
+        logger.warn(`Data quality warning: stream=${stream} id=${id} warnings=${warnings}`);
+      }
+
+      return true;
+    });
+
     await Promise.all(
-      parsed.map(({ event }) => {
+      writable.map(({ event }) => {
         if (event.eventType === 'trade') {
           return QuestDBWriter.writeTrade(
             event.exchange,
@@ -154,11 +213,25 @@ export class MarketStreamWorker {
       }),
     );
     await QuestDBWriter.flush();
-    parsed.forEach(({ stream, id }) => {
+
+    // Acknowledge events only after all writes have been flushed.
+    writable.forEach(({ stream, id }) => {
       const ids = acknowledged.get(stream) || [];
       ids.push(id);
       acknowledged.set(stream, ids);
     });
+
+    for (const invalid of qualityErrors) {
+      try {
+        await this.client.deadLetter(invalid.stream, invalid.entry, invalid.reason);
+        const ids = acknowledged.get(invalid.stream) || [];
+        ids.push(invalid.id);
+        acknowledged.set(invalid.stream, ids);
+      } catch (deadLetterError) {
+        logger.error(`Redis quality dead-letter failed: stream=${invalid.stream} id=${invalid.id}`, deadLetterError);
+      }
+    }
+
     for (const [stream, ids] of acknowledged) await this.client.acknowledge(stream, ids, this.group);
   }
 

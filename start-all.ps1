@@ -10,6 +10,47 @@ $mutex = [System.Threading.Mutex]::new($false, 'Local\DataSynchronizer.start-all
 $hasMutex = $false
 $roles = @()
 
+function Disable-WindowsUpdate {
+    Write-Host '[supervisor] disabling Windows Update...'
+    try {
+        # 禁用 Windows Update 服务
+        $wuService = Get-Service -Name wuauserv -ErrorAction SilentlyContinue
+        if ($wuService) {
+            Stop-Service -Name wuauservc -Force -ErrorAction SilentlyContinue
+            Set-Service -Name wuauservc -StartupType Disabled -ErrorAction SilentlyContinue
+            Write-Host '[supervisor] Windows Update service disabled'
+        }
+
+        # 禁用 Update Orchestrator Service
+        $uoService = Get-Service -Name UsoSvc -ErrorAction SilentlyContinue
+        if ($uoService) {
+            Stop-Service -Name UsoSvc -Force -ErrorAction SilentlyContinue
+            Set-Service -Name UsoSvc -StartupType Disabled -ErrorAction SilentlyContinue
+            Write-Host '[supervisor] Update Orchestrator Service disabled'
+        }
+
+        # 禁用 BITS (Background Intelligent Transfer Service)
+        $bitsService = Get-Service -Name BITS -ErrorAction SilentlyContinue
+        if ($bitsService) {
+            Stop-Service -Name BITS -Force -ErrorAction SilentlyContinue
+            Set-Service -Name BITS -StartupType Disabled -ErrorAction SilentlyContinue
+            Write-Host '[supervisor] BITS service disabled'
+        }
+
+        # 禁用组策略 - 禁止自动下载和安装更新
+        $regPath = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'
+        if (-not (Test-Path $regPath)) {
+            New-Item -Path $regPath -Force | Out-Null
+        }
+        Set-ItemProperty -Path $regPath -Name 'NoAutoUpdate' -Value 1 -Force
+        Set-ItemProperty -Path $regPath -Name 'AUOptions' -Value 2 -Force
+        Write-Host '[supervisor] Windows Update group policy configured'
+    }
+    catch {
+        Write-Warning "[supervisor] failed to disable Windows Update: $($_.Exception.Message)"
+    }
+}
+
 function Start-Role {
     param([hashtable]$Role)
 
@@ -65,6 +106,9 @@ try {
         $processIds = ($conflicts | Select-Object -ExpandProperty ProcessId) -join ', '
         throw "Existing DataSynchronizer Node process detected (PID: $processIds). Stop the old task before starting the full supervisor."
     }
+
+    # 禁用 Windows 系统升级，防止自动重启中断数据监听
+    Disable-WindowsUpdate
 
     Push-Location $projectDirectory
     try {
