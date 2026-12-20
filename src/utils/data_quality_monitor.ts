@@ -2,7 +2,6 @@ import { logger } from '../logger';
 import {
   DataAnomalyDetector,
   DataCompletenessChecker,
-  DataQualityReportGenerator,
   OrderbookDataValidator,
   QualityCheckResult,
   TimeSeriesConsistencyChecker,
@@ -41,7 +40,7 @@ export class DataQualityMonitor {
 
   private stats: QualityStats;
 
-  private reportGenerator: DataQualityReportGenerator;
+  private checkCounts = { totalChecks: 0, passedChecks: 0, failedChecks: 0, warnings: 0 };
 
   private consistencyChecker: TimeSeriesConsistencyChecker;
 
@@ -72,7 +71,6 @@ export class DataQualityMonitor {
       warningsByType: new Map(),
     };
 
-    this.reportGenerator = new DataQualityReportGenerator();
     this.consistencyChecker = new TimeSeriesConsistencyChecker();
     this.completenessChecker = new DataCompletenessChecker();
     this.anomalyDetector = new DataAnomalyDetector();
@@ -231,21 +229,18 @@ export class DataQualityMonitor {
    * 记录检查结果统计
    */
   private recordResults(results: QualityCheckResult[]): void {
+    this.checkCounts.totalChecks += results.length;
     for (const result of results) {
-      this.reportGenerator.addResult(result);
-
-      if (!result.passed) {
-        if (result.severity === 'error') {
-          this.stats.errorsByType.set(
-            result.checkName,
-            (this.stats.errorsByType.get(result.checkName) || 0) + 1,
-          );
-        } else if (result.severity === 'warning') {
-          this.stats.warningsByType.set(
-            result.checkName,
-            (this.stats.warningsByType.get(result.checkName) || 0) + 1,
-          );
-        }
+      if (result.passed) {
+        this.checkCounts.passedChecks++;
+      } else if (result.severity === 'error') {
+        this.checkCounts.failedChecks++;
+        const counts = this.stats.errorsByType;
+        counts.set(result.checkName, (counts.get(result.checkName) || 0) + 1);
+      } else if (result.severity === 'warning') {
+        this.checkCounts.warnings++;
+        const counts = this.stats.warningsByType;
+        counts.set(result.checkName, (counts.get(result.checkName) || 0) + 1);
       }
     }
   }
@@ -254,7 +249,7 @@ export class DataQualityMonitor {
    * 生成和输出报告
    */
   private generateReport(): void {
-    const report = this.reportGenerator.generate();
+    const report = this.checkCounts;
 
     if (report.totalChecks === 0) return;
 
@@ -327,7 +322,7 @@ export class DataQualityMonitor {
       errorsByType: new Map(),
       warningsByType: new Map(),
     };
-    this.reportGenerator.reset();
+    this.checkCounts = { totalChecks: 0, passedChecks: 0, failedChecks: 0, warnings: 0 };
     this.consistencyChecker.reset();
     this.completenessChecker.reset();
     this.anomalyDetector.reset();

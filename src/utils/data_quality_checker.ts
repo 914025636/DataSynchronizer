@@ -416,13 +416,37 @@ export class TimeSeriesConsistencyChecker {
   }
 }
 
+// Keep a fixed FIFO window during replay; QuestDB enforces durable deduplication.
+const recentIdLimit = 100000;
+
+class RecentIds {
+  private readonly ids = new Set<string>();
+  private readonly slots: string[] = [];
+  private next = 0;
+
+  remember(key: string): boolean {
+    if (this.ids.has(key)) return false;
+    if (this.slots.length === recentIdLimit) this.ids.delete(this.slots[this.next]);
+    this.slots[this.next] = key;
+    this.next = (this.next + 1) % recentIdLimit;
+    this.ids.add(key);
+    return true;
+  }
+
+  clear(): void {
+    this.ids.clear();
+    this.slots.length = 0;
+    this.next = 0;
+  }
+}
+
 /**
  * 数据完整性检查
  */
 export class DataCompletenessChecker {
-  private seenTradeIds = new Set<string>();
+  private readonly seenTradeIds = new RecentIds();
 
-  private seenOrderbookSequences = new Map<string, Set<number>>();
+  private readonly seenOrderbookSequences = new RecentIds();
 
   /**
    * 检查trade ID是否重复
@@ -430,7 +454,7 @@ export class DataCompletenessChecker {
   checkTradeIdDuplicate(exchange: string, symbol: string, tradeId: string): QualityCheckResult {
     const key = `${exchange}:${symbol}:${tradeId}`;
 
-    if (this.seenTradeIds.has(key)) {
+    if (!this.seenTradeIds.remember(key)) {
       return {
         passed: false,
         checkName: 'trade-id-duplicate',
@@ -441,7 +465,6 @@ export class DataCompletenessChecker {
       };
     }
 
-    this.seenTradeIds.add(key);
     return {
       passed: true,
       checkName: 'trade-id-unique',
@@ -465,13 +488,7 @@ export class DataCompletenessChecker {
       };
     }
 
-    const key = `${exchange}:${symbol}`;
-    if (!this.seenOrderbookSequences.has(key)) {
-      this.seenOrderbookSequences.set(key, new Set());
-    }
-
-    const sequences = this.seenOrderbookSequences.get(key)!;
-    if (sequences.has(sequence)) {
+    if (!this.seenOrderbookSequences.remember(`${exchange}:${symbol}:${sequence}`)) {
       return {
         passed: false,
         checkName: 'orderbook-sequence-duplicate',
@@ -482,7 +499,6 @@ export class DataCompletenessChecker {
       };
     }
 
-    sequences.add(sequence);
     return {
       passed: true,
       checkName: 'orderbook-sequence-valid',

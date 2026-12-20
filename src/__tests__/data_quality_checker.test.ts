@@ -311,6 +311,19 @@ describe('DataCompletenessChecker', () => {
     checker = new DataCompletenessChecker();
   });
 
+  it('evicts old IDs but still detects recent duplicates during a long replay', () => {
+    for (let i = 0; i <= 100000; i++) {
+      checker.checkTradeIdDuplicate('binance', 'BTC/USDT', String(i));
+      checker.checkOrderbookSequence('binance', 'BTC/USDT', i);
+    }
+    expect(checker.checkTradeIdDuplicate('binance', 'BTC/USDT', '100000').passed).toBe(false);
+    expect(checker.checkOrderbookSequence('binance', 'BTC/USDT', 100000).passed).toBe(false);
+    expect(checker.checkTradeIdDuplicate('binance', 'BTC/USDT', '0').passed).toBe(true);
+    expect(checker.checkOrderbookSequence('binance', 'BTC/USDT', 0).passed).toBe(true);
+    expect(checker.checkTradeIdDuplicate('binance', 'BTC/USDC', '100000').passed).toBe(true);
+    expect(checker.checkOrderbookSequence('binance', 'BTC/USDC', 100000).passed).toBe(true);
+  });
+
   describe('checkTradeIdDuplicate', () => {
     it('should pass with unique trade IDs', () => {
       const result = checker.checkTradeIdDuplicate('binance', 'BTC/USDT', 'trade123');

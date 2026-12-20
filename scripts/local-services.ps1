@@ -1,5 +1,5 @@
 $ErrorActionPreference = 'Stop'
-$script:ProjectDirectory = Split-Path $PSScriptRoot -Parent
+$script:ProjectDirectory = if ($PSScriptRoot) { Split-Path $PSScriptRoot -Parent } elseif ($MyInvocation.MyCommand.Path) { Split-Path (Split-Path $MyInvocation.MyCommand.Path) -Parent } else { 'D:\Git\DataSynchronizer' }
 $script:LocalHome = if ($env:DATASYNCHRONIZER_HOME) { $env:DATASYNCHRONIZER_HOME } else { 'D:\DataSynchronizer' }
 $script:LocalPrograms = Join-Path $script:LocalHome 'services'
 $script:LocalData = Join-Path $script:LocalHome 'data'

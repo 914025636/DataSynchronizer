@@ -1,14 +1,27 @@
 [CmdletBinding()]
 param(
     [string]$QuestDBInstallDir = 'D:\Program Files\questdb-9.4.3-rt-windows-x86-64',
-    [string]$QuestDBDataDir = (Join-Path $PSScriptRoot 'qdbroot')
+    [string]$QuestDBDataDir = '',
+    [switch]$FromBatch
 )
 
 $ErrorActionPreference = 'Stop'
-$projectDirectory = $PSScriptRoot
+$projectDirectory = if ($PSScriptRoot) { $PSScriptRoot } else { 'D:\Git\DataSynchronizer' }
+Write-Host "[DEBUG] projectDirectory = $projectDirectory"
+if (-not $QuestDBDataDir) { $QuestDBDataDir = Join-Path $projectDirectory 'qdbroot' }
 $mutex = [System.Threading.Mutex]::new($false, 'Local\DataSynchronizer.start-all')
 $hasMutex = $false
 $roles = @()
+$guardLog = $null
+$precheckOnly = $FromBatch -and $env:PRECHECK_ONLY -eq '1'
+
+function Write-GuardianLog {
+    param([string]$Message)
+
+    if ($script:guardLog) {
+        Add-Content -LiteralPath $script:guardLog -Encoding UTF8 -Value "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] $Message"
+    }
+}
 
 function Disable-WindowsUpdate {
     Write-Host '[supervisor] disabling Windows Update...'
@@ -80,6 +93,7 @@ function Start-Role {
     $Role.StartedAt = [DateTime]::UtcNow
     $Role.NextStart = $null
     $Role.StableReset = $false
+    Write-GuardianLog "[START] role=$($Role.Name) pid=$($process.Id) attempt=$($Role.Restarts)"
     Write-Host "[supervisor] role started: $($Role.Name) pid=$($process.Id)"
 }
 
@@ -99,7 +113,7 @@ try {
 
     $managedScripts = @('build/index.js', 'build/stream_worker.js')
     $conflicts = Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" | Where-Object {
-        $commandLine = ($_.CommandLine -replace '\\', '/').ToLowerInvariant()
+        $commandLine = ([string]$_.CommandLine -replace '\\', '/').ToLowerInvariant()
         $managedScripts | Where-Object { $commandLine.Contains($_) }
     }
     if ($conflicts) {
@@ -107,12 +121,18 @@ try {
         throw "Existing DataSynchronizer Node process detected (PID: $processIds). Stop the old task before starting the full supervisor."
     }
 
-    # 禁用 Windows 系统升级，防止自动重启中断数据监听
-    Disable-WindowsUpdate
+    if (-not $FromBatch) {
+        Disable-WindowsUpdate
+    }
 
     Push-Location $projectDirectory
     try {
-        & "$projectDirectory\start-local-services.ps1"
+        $nodePath = (Get-Command node.exe -ErrorAction Stop).Source
+        if ($FromBatch -and $env:USE_DOCKER_QUESTDB -eq '1') {
+            & "$projectDirectory\start-questdb-docker.ps1"
+        } else {
+            & "$projectDirectory\start-local-services.ps1" -ScriptRoot $projectDirectory
+        }
 
         if (-not (Test-Path "$projectDirectory\node_modules")) {
             & npm.cmd install
@@ -130,8 +150,15 @@ try {
         Pop-Location
     }
 
-    $nodeCommand = Get-Command node.exe -ErrorAction Stop
-    $nodePath = $nodeCommand.Source
+    if ($precheckOnly) {
+        Write-Host '[supervisor] precheck passed'
+        return
+    }
+
+    if ($FromBatch) {
+        $logDir = New-Item -ItemType Directory -Force -Path (Join-Path $projectDirectory 'logs')
+        $guardLog = Join-Path $logDir.FullName "guardian-$(Get-Date -Format 'yyyy-MM-dd').log"
+    }
     $roles = @(
         @{ Name = 'producer'; Script = 'build\index.js'; Mode = $null; Consumer = $null; Process = $null; Restarts = 0; StartedAt = $null; NextStart = $null; StableReset = $false },
         @{ Name = 'trades'; Script = 'build\stream_worker.js'; Mode = 'trades'; Consumer = 'trades-supervised'; Process = $null; Restarts = 0; StartedAt = $null; NextStart = $null; StableReset = $false },
@@ -160,6 +187,10 @@ try {
                 $exitCode = $role.Process.ExitCode
                 $role.Process.Dispose()
                 $role.Process = $null
+                Write-GuardianLog "[EXIT] role=$($role.Name) code=$exitCode duration=$([int]($now - $role.StartedAt).TotalSeconds)s"
+                if ($FromBatch -and $role.Name -eq 'producer' -and $exitCode -eq 0) {
+                    return
+                }
                 $role.Restarts += 1
                 if ($role.Restarts -ge 10) {
                     throw "Required role $($role.Name) exited too often; last exit code=$exitCode."
@@ -198,5 +229,6 @@ finally {
         $mutex.ReleaseMutex()
     }
     $mutex.Dispose()
+    Write-GuardianLog '[STOP] supervisor stopped'
     Write-Host '[supervisor] stopped'
 }

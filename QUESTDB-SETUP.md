@@ -11,7 +11,21 @@
 
 ### 1️⃣ 启动 QuestDB
 
-**选项 A：Docker（当前项目推荐）**
+**Windows 默认启动**
+
+配置好 `.env` 后双击 [start.bat](./start.bat)。它调用 [start-all.ps1](./start-all.ps1) 准备本机 MySQL、Redis 和 QuestDB，编译一次 TypeScript，并统一守护 `producer`（采集）、`trades`（成交写入）和 `orderbook`（订单簿写入）。默认安装目录为 `D:\DataSynchronizer\services`，可用 `DATASYNCHRONIZER_HOME` 指定包含 `services` 的目录。
+
+启动时应看到三个 `role started` 和 `[supervisor] ready`。不要再同时运行 [start-stream-workers.bat](./start-stream-workers.bat)。如已有采集或写入进程，启动器会在编译前退出，避免重复采集。确认写入时还应检查两条 Redis 流的消费组和 QuestDB 表的最新时间；有积压时，写入进程会先处理旧消息。
+
+在项目目录运行以下命令可只编译并启动、检查依赖服务。
+
+```cmd
+cmd /d /c "set PRECHECK_ONLY=1&& call start.bat"
+```
+
+**可选 Docker 模式**
+
+在启动批处理前设置环境变量 `USE_DOCKER_QUESTDB=1`，或单独运行以下脚本准备 Docker 服务。
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\start-questdb-docker.ps1
@@ -25,7 +39,7 @@ powershell -ExecutionPolicy Bypass -File .\start-questdb-docker.ps1
 docker compose up -d
 ```
 
-Windows ZIP/Scoop 独立实例只作为备选方案。不要同时启动独立 QuestDB 和 Docker QuestDB，否则会争用 `9000`、`9009` 端口并产生两套数据。Docker SQL 对外端口使用 `18812`，以避开本机 Windows 保留的 `8812` 端口范围。
+不要同时启动独立 QuestDB 和 Docker QuestDB，否则会争用 `9000`、`9009` 端口并产生两套数据。Docker SQL 对外端口使用 `18812`，以避开本机 Windows 保留的 `8812` 端口范围。
 
 ### 2️⃣ 配置环境变量
 
@@ -37,8 +51,8 @@ cp .env.example .env
 编辑 `.env` 中的 QuestDB 地址（如果不是本地）：
 ```env
 QUESTDB_HOST=localhost
-QUESTDB_PROTOCOL=tcp
-QUESTDB_PORT=9009
+QUESTDB_PROTOCOL=http
+QUESTDB_PORT=9000
 ```
 
 如果交易所网络需要本地代理，可配置 CCXT 的 HTTP/WSS 代理：
@@ -54,11 +68,15 @@ Windows 本地安装可使用项目脚本启动 QuestDB，无需安装 Windows �
 powershell -ExecutionPolicy Bypass -File .\start-questdb.ps1
 ```
 
-### 3️⃣ 编译并运行
+### 3️⃣ 手动分进程运行（仅限未使用上述启动器时）
 
-```bash
+依赖服务已就绪后，编译一次，在独立终端分别运行采集和两个写入进程。只运行 `npm start` 不会把 Redis 消息写入 QuestDB。
+
+```cmd
 npm run build
 npm start
+npm run start:trade-worker
+npm run start:orderbook-worker
 ```
 
 ### 4️⃣ 验证数据

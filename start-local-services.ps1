@@ -1,49 +1,82 @@
 [CmdletBinding()]
 param(
     [string]$QuestDBDataDir = '',
-    [int]$ServiceTimeoutSeconds = 90
+    [int]$ServiceTimeoutSeconds = 90,
+    [string]$ScriptRoot
 )
 
-. (Join-Path $PSScriptRoot 'scripts\local-services.ps1')
+$root = if ($ScriptRoot) { $ScriptRoot } elseif ($PSScriptRoot) { $PSScriptRoot } elseif ($MyInvocation.MyCommand.Path) { Split-Path $MyInvocation.MyCommand.Path -Parent } else { 'D:\Git\DataSynchronizer' }
+Write-Host "[DEBUG local-services] root=$root"
+. (Join-Path $root 'scripts\local-services.ps1')
+Write-Host "[DEBUG local-services] dot-source done"
 Set-LocalEnvironment
+Write-Host "[DEBUG local-services] set-local-env done"
 
 $programs = $script:LocalPrograms
+Write-Host "[DEBUG local-services] programs=$programs"
 $data = $script:LocalData
+Write-Host "[DEBUG local-services] data=$data"
 $questdb = Join-Path $programs 'questdb'
+Write-Host "[DEBUG local-services] questdb=$questdb"
 $redis = Join-Path $programs 'redis\Redis-8.10.3-Windows-x64-cygwin'
+Write-Host "[DEBUG local-services] redis=$redis"
 $mysql = Join-Path $programs 'mysql'
+Write-Host "[DEBUG local-services] mysql=$mysql"
 $grafana = Join-Path $programs 'grafana'
+Write-Host "[DEBUG local-services] grafana=$grafana"
 $php = Join-Path $programs 'php\php.exe'
+Write-Host "[DEBUG local-services] php=$php"
 $phpMyAdmin = Join-Path $programs 'phpmyadmin'
+Write-Host "[DEBUG local-services] phpMyAdmin=$phpMyAdmin"
 $redisPort = [int](Get-LocalSetting 'REDIS_PORT' '6380')
+Write-Host "[DEBUG local-services] redisPort=$redisPort"
 $httpPort = [int](Get-LocalSetting 'QUESTDB_HTTP_PORT' '9000')
-$ilpPort = [int](Get-LocalSetting 'QUESTDB_PORT' '9009')
+$tcpPort = 9009
+if ((Get-LocalSetting 'QUESTDB_PROTOCOL' 'http') -in @('http', 'https')) {
+    $httpPort = [int](Get-LocalSetting 'QUESTDB_PORT' $httpPort)
+    $ilpPort = $httpPort
+} else {
+    $tcpPort = [int](Get-LocalSetting 'QUESTDB_PORT' $tcpPort)
+    $ilpPort = $tcpPort
+}
+Write-Host "[DEBUG local-services] httpPort=$httpPort"
+Write-Host "[DEBUG local-services] ilpPort=$ilpPort"
 $pgPort = [int](Get-LocalSetting 'QUESTDB_SQL_PORT' '18812')
+Write-Host "[DEBUG local-services] pgPort=$pgPort"
 
+Write-Host "[DEBUG local-services] checking MySQL path"
 if (-not (Test-Path (Join-Path $mysql 'bin\mysqld.exe'))) {
     throw "MySQL is not installed: $(Join-Path $mysql 'bin\mysqld.exe')"
 }
+Write-Host "[DEBUG local-services] checking MySQL client path"
 if (-not (Test-Path (Join-Path $mysql 'bin\mysql.exe'))) {
     throw "MySQL client is missing: $(Join-Path $mysql 'bin\mysql.exe')"
 }
+Write-Host "[DEBUG local-services] checking QuestDB path"
 if (-not (Test-Path (Join-Path $questdb 'bin\questdb.exe'))) {
     throw "QuestDB is not installed: $(Join-Path $questdb 'bin\questdb.exe')"
 }
+Write-Host "[DEBUG local-services] checking Redis path"
 if (-not (Test-Path (Join-Path $redis 'redis-server.exe'))) {
     throw "Redis 8 Windows is not installed: $(Join-Path $redis 'redis-server.exe')"
 }
+Write-Host "[DEBUG local-services] checking QuestDB Java path"
 if (-not (Test-Path (Join-Path $questdb 'bin\java.exe'))) {
     throw 'The QuestDB Windows distribution is missing its bundled Java runtime.'
 }
 
+Write-Host "[DEBUG local-services] getting QuestDB process"
 $questProcess = Get-CimInstance Win32_Process -Filter "name = 'questdb.exe'" -ErrorAction SilentlyContinue |
     Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($questdb, [StringComparison]::OrdinalIgnoreCase) }
+Write-Host "[DEBUG local-services] questProcess=$($questProcess -ne $null)"
 if ($questProcess -and $questProcess.CommandLine -match '(?i)(?:\s-d\s|--dir[= ]|--root[= ])([^\s]+)') {
     $activeData = $Matches[1].Trim('"')
 } else {
     $activeData = ''
 }
-$portIsBusy = Test-LocalPort $httpPort -or (Test-LocalPort $ilpPort) -or (Test-LocalPort $pgPort)
+Write-Host "[DEBUG local-services] activeData=$activeData"
+$portIsBusy = (Test-LocalPort $httpPort) -or (Test-LocalPort $tcpPort) -or (Test-LocalPort $pgPort)
+Write-Host "[DEBUG local-services] portIsBusy=$portIsBusy"
 $questSqlHealthy = $false
 if ($portIsBusy -and (Test-LocalPort $httpPort)) {
     try {
@@ -57,6 +90,7 @@ if ($portIsBusy -and -not $questSqlHealthy) {
     throw "QuestDB ports are occupied but SQL health check failed; refusing to start another instance. Check the existing server on 127.0.0.1:$httpPort."
 }
 $reuseHealthyQuest = $portIsBusy -and $questSqlHealthy
+Write-Host "[DEBUG local-services] reuseHealthyQuest=$reuseHealthyQuest"
 if ($reuseHealthyQuest) {
     $questData = $null
 } elseif ($QuestDBDataDir) {
@@ -71,7 +105,7 @@ if ($reuseHealthyQuest) {
     $questData = Join-Path 'D:\Program Files\questdb-9.4.3-rt-windows-x86-64\bin' 'qdbroot'
 } else {
     $questData = Join-Path $data 'questdb'
-    $repoData = Join-Path $PSScriptRoot 'qdbroot'
+    $repoData = Join-Path $root 'qdbroot'
     if ((Test-Path (Join-Path $repoData 'db\.data_id')) -and -not (Test-Path (Join-Path $questData 'db\.data_id'))) {
         $repoSize = [long](Get-ChildItem $repoData -File -Recurse | Measure-Object -Property Length -Sum).Sum
         $drive = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($questData))
@@ -93,11 +127,11 @@ if (-not $reuseHealthyQuest -and (Test-Path (Join-Path $questData 'db\.data_id')
     Write-Host "Using existing QuestDB data: $questData"
 } elseif (-not $reuseHealthyQuest -and -not (Test-Path (Join-Path $questData 'db\.data_id'))) {
     $canonicalNewData = [IO.Path]::GetFullPath((Join-Path $data 'questdb'))
-    if ($questData -eq $canonicalNewData -and (Test-Path (Join-Path $PSScriptRoot 'qdbroot\conf\server.conf'))) {
+    if ($questData -eq $canonicalNewData -and (Test-Path (Join-Path $root 'qdbroot\conf\server.conf'))) {
         $targetQuestConfig = Join-Path $questData 'conf\server.conf'
         New-Item -ItemType Directory -Force -Path (Join-Path $questData 'conf') | Out-Null
-        $tunedConfig = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'qdbroot\conf\server.conf'))
-        foreach ($setting in @(@{ Pattern = '(?m)^#?http\.net\.bind\.to=.*$'; Value = "http.net.bind.to=127.0.0.1:$httpPort" }, @{ Pattern = '(?m)^#?line\.tcp\.net\.bind\.to=.*$'; Value = "line.tcp.net.bind.to=127.0.0.1:$ilpPort" }, @{ Pattern = '(?m)^#?pg\.net\.bind\.to=.*$'; Value = "pg.net.bind.to=127.0.0.1:$pgPort" })) {
+        $tunedConfig = [IO.File]::ReadAllText((Join-Path $root 'qdbroot\conf\server.conf'))
+        foreach ($setting in @(@{ Pattern = '(?m)^#?http\.net\.bind\.to=.*$'; Value = "http.net.bind.to=127.0.0.1:$httpPort" }, @{ Pattern = '(?m)^#?line\.tcp\.net\.bind\.to=.*$'; Value = "line.tcp.net.bind.to=127.0.0.1:$tcpPort" }, @{ Pattern = '(?m)^#?pg\.net\.bind\.to=.*$'; Value = "pg.net.bind.to=127.0.0.1:$pgPort" })) {
             if ($tunedConfig -match $setting.Pattern) { $tunedConfig = [regex]::Replace($tunedConfig, $setting.Pattern, $setting.Value, 1) }
             else { $tunedConfig += "`r`n$($setting.Value)`r`n" }
         }
@@ -105,10 +139,12 @@ if (-not $reuseHealthyQuest -and (Test-Path (Join-Path $questData 'db\.data_id')
     }
 }
 
-$questConfigSource = Join-Path $PSScriptRoot 'qdbroot\conf\server.conf'
-$questConfigTarget = Join-Path $questData 'conf\server.conf'
-if (-not $reuseHealthyQuest -and (Test-Path $questConfigSource) -and (Test-Path (Join-Path $questData 'db\.data_id'))) {
-    Write-Host "Keeping existing QuestDB data and config unchanged: $questData"
+$questConfigSource = Join-Path $root 'qdbroot\conf\server.conf'
+if (-not $reuseHealthyQuest) {
+    $questConfigTarget = Join-Path $questData 'conf\server.conf'
+    if ((Test-Path $questConfigSource) -and (Test-Path (Join-Path $questData 'db\.data_id'))) {
+        Write-Host "Keeping existing QuestDB data and config unchanged: $questData"
+    }
 }
 
 $mysqlPort = [int](Get-LocalSetting 'MYSQL_PORT' '3306')
@@ -161,10 +197,14 @@ if (Test-LocalPort $mysqlPort) {
         }
     }
 }
+$initializeMySql = $false
 if (-not (Test-LocalPort $mysqlPort)) {
     if (-not (Test-Path $mysqlExe)) { throw "MySQL server executable is missing: $mysqlExe" }
-    $initialized = Test-Path (Join-Path $mysqlData 'mysql.ibd')
-    if (-not $initialized) {
+    if (-not $mysqlPassword) {
+        throw 'MYSQL_PASS is empty. Set a nonempty local MySQL password in .env before initializing MySQL or starting the application.'
+    }
+    $initializeMySql = -not (Test-Path (Join-Path $mysqlData 'mysql.ibd'))
+    if ($initializeMySql) {
         $existingMysqlFiles = @(Get-ChildItem $mysqlData -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne 'files' })
         if ($existingMysqlFiles.Count -gt 0) {
             throw "Refusing to initialize a nonempty unrecognized MySQL data directory: $mysqlData"
@@ -179,13 +219,12 @@ if (-not (Test-LocalPort $mysqlPort)) {
         }
     }
     $mysqlManagedProcess = Start-LocalManagedProcess -Name 'mysql' -Executable $mysqlExe -Arguments @("--defaults-file=`"$mysqlConfig`"") -WorkingDirectory $mysql -Port $mysqlPort -TimeoutSeconds $ServiceTimeoutSeconds
+}
+if ($initializeMySql) {
     $mysqlUserSql = $mysqlUser.Replace('\','\\').Replace("'","\'")
     $mysqlPasswordSql = $mysqlPassword.Replace('\','\\').Replace("'","\'")
     $appDbSql = $appDb.Replace('`','``')
     $exchangeDbSql = $exchangeDb.Replace('`','``')
-    if (-not $mysqlPassword) {
-        throw 'MYSQL_PASS is empty. Set a nonempty local MySQL password in .env before initializing MySQL or starting the application.'
-    }
     $mysqlSql = @"
 ALTER USER '$mysqlUserSql'@'localhost' IDENTIFIED BY '$mysqlPasswordSql';
 CREATE USER IF NOT EXISTS '$mysqlUserSql'@'127.0.0.1' IDENTIFIED BY '$mysqlPasswordSql';
@@ -283,7 +322,7 @@ if ($reuseHealthyQuest) {
     if ($LASTEXITCODE -ne 0) { throw "QuestDB service start failed: $startResult" }
     Save-LocalProcessManifest 'questdb' 0 $questExe $httpPort
 }
-foreach ($port in @($httpPort, $ilpPort, $pgPort)) {
+foreach ($port in (@($httpPort, $ilpPort, $pgPort) | Select-Object -Unique)) {
     if (-not (Wait-LocalPort -Port $port -TimeoutSeconds $ServiceTimeoutSeconds)) {
     $questProcessId = 0
         throw "QuestDB failed to listen on 127.0.0.1:$port (PID $questProcessId). See $script:LocalLogs\questdb.stderr.log"

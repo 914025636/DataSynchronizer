@@ -2,18 +2,17 @@
 
 ## Native deployment only
 
-Do not install Docker on this machine. The supervisor and QuestDB preparation
-task use start-questdb.ps1 and an existing native QuestDB installation. The script
-accepts InstallDir and DataDir; its default data directory is the workspace
-qdbroot. MySQL and Redis (5.0+ for streams, 6.2+ for trimming) must already be
-available separately. No service is installed automatically. Legacy
-Docker-specific utility scripts are not needed.
+Run [start.bat](../start.bat) to prepare the native services with
+[start-local-services.ps1](../start-local-services.ps1), build once and supervise
+the producer, trades writer and orderbook writer together. No Docker installation
+is required. Do not start additional workers alongside the supervisor. A working
+producer alone can update MySQL snapshots and queue Redis messages without
+advancing QuestDB. Verify both stream groups and the event times in QuestDB.
 
 start-questdb.ps1 runs QuestDB in console mode in a minimized window, so it needs
 neither a Windows service nor Administrator rights. It does nothing when the HTTP
 endpoint already answers, and -Restart stops the console instance for the data
-directory first. Pass -QuestDBInstallDir and -QuestDBDataDir to start-all.ps1 to
-override the native executable and data paths.
+directory first. Use that script only when preparing QuestDB separately.
 
 Use QuestDB with WAL and deduplication support (the native script targets 9.4.3).
 Set QUESTDB_PROTOCOL=http and QUESTDB_PORT=9000. The writer requires HTTP write
@@ -40,6 +39,11 @@ XTRIM MINID ~ below the oldest unacknowledged entry of every consumer group
 Redis memory, disk and the outbox. Enable Redis persistence appropriate to the
 required durability (for example AOF). The existing MAX_LENGTH option still
 bounds dead-letter streams.
+
+The quality monitor accumulates check counts, not the full history of individual
+results. It tracks the last 100,000 distinct trade keys and 100,000 distinct
+orderbook sequence keys separately per worker, including exchange and symbol in
+each key. Older duplicates rely on QuestDB's persistent deduplication keys.
 
 QuestDB flushes every write batch before resolving its tasks. The consumer ACKs
 only after the complete batch succeeds. WAL deduplication uses existing columns:
