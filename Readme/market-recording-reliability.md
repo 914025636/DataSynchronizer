@@ -4,10 +4,34 @@
 
 Run [start.bat](../start.bat) to prepare the native services with
 [start-local-services.ps1](../start-local-services.ps1), build once and supervise
-the producer, trades writer and orderbook writer together. No Docker installation
-is required. Do not start additional workers alongside the supervisor. A working
-producer alone can update MySQL snapshots and queue Redis messages without
-advancing QuestDB. Verify both stream groups and the event times in QuestDB.
+the producer, trades writer, orderbook writer and recording monitor together with
+MySQL, Redis and QuestDB. No Docker installation is required. Do not start additional workers
+alongside the supervisor. A working producer alone can update MySQL snapshots and
+queue Redis messages without advancing QuestDB. Verify both stream groups and the
+event times in QuestDB.
+
+When a database port stops listening, the supervisor relaunches the same instance
+with its original command or Windows service and keeps retrying without stopping
+the collectors. Restarting a Windows service needs an elevated start.bat. A Node
+process that ends is restarted after five seconds, and every five minutes once it
+has failed ten times in a row; the others keep running. The full rules are in
+[QUESTDB-SETUP.md](../QUESTDB-SETUP.md), together with unattended startup, clock
+synchronization, alerts and log files.
+
+When QuestDB is not running, start.bat opens the data directory that was served last
+(run\questdb-data.txt in the directory of the native services), unless
+QUESTDB_DATA_DIR names another one. If that directory is missing, it stops with an
+error instead of starting an empty database.
+
+Redis appends every message to a file and flushes that file to disk once a second,
+so messages survive a crash or restart of Redis. start.bat also switches this on for
+a running instance that it started with an older configuration. The file stays small,
+because messages are trimmed once they are written to QuestDB.
+
+A power failure can still cost the last seconds: messages Redis had not flushed, and
+rows QuestDB had accepted, because QuestDB leaves flushing to Windows by default
+(cairo.commit.mode=nosync). Afterwards compare the trades of those minutes with the
+exchange as described in [QUESTDB-SETUP.md](../QUESTDB-SETUP.md).
 
 start-questdb.ps1 runs QuestDB in console mode in a minimized window, so it needs
 neither a Windows service nor Administrator rights. It does nothing when the HTTP
@@ -36,9 +60,15 @@ Redis stream insertion no longer uses MAXLEN, because trimming may delete
 unconsumed messages. Instead, each stream worker periodically runs
 XTRIM MINID ~ below the oldest unacknowledged entry of every consumer group
 (requires Redis 6.2+; older servers log a warning and are not trimmed). Monitor
-Redis memory, disk and the outbox. Enable Redis persistence appropriate to the
-required durability (for example AOF). The existing MAX_LENGTH option still
-bounds dead-letter streams.
+Redis memory, disk and the outbox. The existing MAX_LENGTH option still bounds
+dead-letter streams.
+
+Only events that are broken in themselves are rejected: invalid values, a malformed
+book or a crossed snapshot. Checks that depend on earlier events, such as timestamp
+order and repeated trade IDs, only warn, because a batch that QuestDB did not accept
+is validated again when it is retried. Rejected events stay in
+`<stream>:dead-letter`. `node build/replay_dead_letters.js` counts those that are
+valid by the current rules, and `--apply` returns them to the stream.
 
 The quality monitor accumulates check counts, not the full history of individual
 results. It tracks the last 100,000 distinct trade keys and 100,000 distinct
@@ -54,14 +84,16 @@ written and may be dropped manually. Existing duplicates are not cleaned.
 
 ## Binance raw trade recovery
 
-The three configured Binance markets retain raw trade IDs. A gap triggers recent
-raw trade lookup, then paginated historical raw trade lookup if required.
-Aggregate trades are never substituted. Recovered trades are persisted page by
-page and the checkpoint advances after each accepted page, so long gaps neither
-hold all trades in memory nor restart from scratch after a failure. Last
-persisted IDs are stored in the outbox checkpoints directory and survive
-restarts. Initial startup without a checkpoint starts live, not at the beginning
-of exchange history.
+The three configured Binance markets retain raw trade IDs. When IDs are missing, the
+range is written to .market-outbox/gaps/binance_pending.json before the checkpoint
+moves past it, and live trades continue at once. A background task fills the queue,
+newest gap first, with one page per second: recent raw trades, then paginated
+historical raw trades. Aggregate trades are never substituted. The queue advances
+after each accepted page, so long gaps neither hold all trades in memory nor restart
+from scratch after a failure. Last persisted IDs are stored in the outbox
+checkpoints directory and survive restarts; an unreadable checkpoint is set aside
+and collection starts live. Initial startup without a checkpoint starts live, not at
+the beginning of exchange history.
 
 Spot IDs must be contiguous before recovery is accepted. USD-M futures streams
 also publish non-market fills ("X": "NA", zero price and quantity) that REST never
@@ -72,14 +104,24 @@ this filtering.
 Spot historical trades are requested unsigned when BINANCE_API_KEY is absent,
 because Binance serves them without a key. Futures historical trades require
 BINANCE_API_KEY; configure it locally with minimum read-only permissions and never
-commit it. Transient errors (network, rate limits, REST lagging the stream) are
-retried. Errors retrying cannot fix (missing credentials, unsupported endpoints,
-rejected parameters) keep the trades the recent window still covers, append the
-missing ID range to .market-outbox/gaps/trade_gaps.jsonl, log an error and resume
-live collection, so a gap is recorded rather than silently skipped or blocking
-all later data. Full coverage still depends on exchange history retention. This
+commit it. Transient errors (network, REST lagging the stream) are retried with
+growing delays of up to ten minutes; a rate limit pauses the whole queue for at least
+a minute. The part of a gap that the last 1000 trades still cover is stored first.
+After an error that retrying cannot fix (missing credentials, unsupported endpoints,
+rejected parameters) the rest of the range stays queued and gets a new chance after a
+restart. Gaps that earlier versions only noted in trade_gaps.jsonl are imported once.
+The monitor reports gaps that are older than six hours. Full coverage still depends on exchange history retention. This
 recovery implementation is Binance-specific; other exchanges retain their
 existing live-only behavior.
+
+When the main hosts fail at startup, or later three times in a row, spot streams and
+requests switch to data-stream.binance.vision and data-api.binance.vision. Those
+serve only the last 1000 raw trades, so the beginning of a longer gap waits until
+api.binance.com is reachable again. Contracts have no such alternative.
+
+The producer starts the live feed before market data, price tickers, sentiment and
+Warden. Slow websites or missing credentials of those modules do not delay or stop
+recording.
 
 Checkpoint and outbox renames retry briefly on EPERM, EACCES and EBUSY, which
 Windows raises while antivirus or indexing services hold a fresh file.
@@ -92,3 +134,17 @@ outbox accepts the event. Replay must replace state on snapshot and delete level
 whose quantity is zero. Exchange downtime cannot be reconstructed from live depth
 alone. HTTP/database integration must be verified with the native services before
 claiming production completeness.
+
+Each stream has its own connection. One that stays silent for 30 seconds (books) or
+two minutes (trades) reconnects without interrupting the others.
+
+Binance streams only changes, so levels outside the downloaded book are unknown. The
+producer subscribes to 5000 levels for spot and 1000 for contracts and stores the best
+CCXT_ORDERBOOK_DEPTH of them. Before the stored levels reach the unknown range, it
+downloads a new book over a second connection and then switches to it.
+
+Rows carry the exchange time of the last merged update in milliseconds. Nothing is
+written while a book receives no updates. Rows written before late December 2026
+differ: their time is the local clock cut to whole seconds, usually one to two seconds
+early, and frames with source_update_count = 0 repeat the last book of an interrupted
+stream.

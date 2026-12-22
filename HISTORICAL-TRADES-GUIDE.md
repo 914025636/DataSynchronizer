@@ -259,10 +259,11 @@ fetchTrades(symbol, since?, limit?, params?)
 `scripts/reconcile_market_data.py` 当前为 `binance`、`okx`、`bybit`、`gate`、`coinbase` 提供统一的有限时间窗抓取入口，但不会把 `has.fetchTrades` 当成历史完整性证明。
 
 - 返回页明确观察到 `end` 边界或在持续推进游标后得到空页，才可能标记 `source_complete=true`。
-- 统一接口返回满页时，同一毫秒可能仍有未返回成交。在原生 ID/cursor 适配器完成真实验证前，工具会以 `native_cursor_required_at_full_page_boundary` 停止并禁止 `--apply`。
+- Binance 不使用统一接口，因为 CCXT 的 `fetchTrades` 默认返回聚合成交，ID 和数量都与库中的原始成交不同。工具先用 `aggTrades` 按时间找到第一个原始成交 ID，再用 `historicalTrades` 按 ID 逐页下载，直到越过 `end`。
+- 其他交易所的统一接口返回满页时，同一毫秒可能仍有未返回成交，工具会以 `native_cursor_required_at_full_page_boundary` 停止并禁止 `--apply`。
 - Bybit 公共接口仅表示近期成交；当前适配器不会据此批准任意历史窗口修复。
 - 相同 `(exchange, symbol, trade_id)` 的字段发生冲突时只报告，不覆盖原始记录。
-- 修复结果进入 QuestDB companion 表，不直接追加到没有唯一约束的原始 `trades`。
+- 修复结果进入 QuestDB companion 表。`scripts/check_and_backfill_questdb_trades.py` 则直接写入有去重键的市场分表。
 
 ## 10. 官方资料
 

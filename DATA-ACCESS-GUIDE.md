@@ -26,8 +26,8 @@
 
 ```env
 QUESTDB_HOST=localhost
-QUESTDB_PROTOCOL=tcp
-QUESTDB_PORT=9009
+QUESTDB_PROTOCOL=http
+QUESTDB_PORT=9000
 QUESTDB_SQL_PORT=18812
 ```
 
@@ -37,7 +37,7 @@ QUESTDB_SQL_PORT=18812
 | --- | --- | --- |
 | `9000` | HTTP | Web Console、REST 查询、ILP over HTTP 写入 |
 | `18812` | PostgreSQL wire | Docker 宿主机端口；映射到容器内 `8812`，供 SQL 客户端、Grafana、`psql`、Python/Node 驱动使用 |
-| `9009` | ILP TCP | InfluxDB Line Protocol 写入，不是首选读取接口 |
+| `9009` | ILP TCP | InfluxDB Line Protocol 写入；本项目通过 `9000` 写入，不使用它 |
 
 Grafana 已配置为通过 PostgreSQL 协议访问 `host.docker.internal:18812`，数据库为 `qdb`，默认本地开发账号见 `grafana/provisioning/datasources/questdb.yml`。
 
@@ -55,18 +55,18 @@ D:\Program Files\questdb-9.4.3-rt-windows-x86-64\bin\qdbroot
 
 | 启动方式 | 数据位置 |
 | --- | --- |
-| `start-questdb.bat` / `questdb.exe start` | QuestDB 安装目录下的默认 `qdbroot`（当前活动实例属于此情况） |
-| `start-questdb.ps1` | 默认显式指定为 `D:\QuestDBData`，可通过 `-DataDir` 修改 |
+| `start.bat` | QuestDB 已在运行时直接使用它；没有运行时打开上次使用的目录，记录在 `D:\DataSynchronizer\run\questdb-data.txt`。`.env` 中的 `QUESTDB_DATA_DIR` 优先 |
+| `start-questdb.bat` / `questdb.exe start` | QuestDB 安装目录下的默认 `qdbroot`（2026-07-19 的活动实例属于此情况） |
+| `start-questdb.ps1` | 默认是仓库根目录的 `qdbroot`，可通过 `-DataDir` 修改 |
 | `docker compose up -d questdb` | Docker 命名卷 `questdb_data`，容器内为 `/var/lib/questdb` |
-| 仓库根目录 `qdbroot/` | 仅是一份本地目录；当前 Compose 和启动脚本均未把它声明为活动数据目录 |
 
 判断实际数据位置时，应查看当前进程的启动参数或启动脚本。即使知道物理目录，也只通过数据库接口读取。
 
 ## 3. QuestDB 表结构
 
-QuestDB 表由 ILP 首次写入时自动创建。以下类型来自当前写入实现 `src/questdb/index.ts`。
+写入进程第一次写入某个市场时创建它的两张表。以下类型来自当前写入实现 `src/questdb/index.ts`。
 
-> ILP `.at(...)` 自动创建的 designated timestamp 列为 `timestamp`。历史文档曾将其写成 `ts`；查询前仍应使用 `table_columns()` 核验活动实例。
+> 市场分表的时间列是 `ts`。`market_data_catalog`、更早版本自动创建的市场分表和旧统一表的时间列是 `timestamp`；查询前用 `table_columns()` 核验。
 
 ### `{market}_trades`：逐笔成交
 
@@ -74,23 +74,23 @@ QuestDB 表由 ILP 首次写入时自动创建。以下类型来自当前写入�
 
 | 字段 | QuestDB 类型 | 含义 |
 | --- | --- | --- |
-| `timestamp` | `TIMESTAMP` | 交易所成交时间；写入端输入 Unix 毫秒，QuestDB 查询结果按时间戳表示 |
+| `ts` | `TIMESTAMP` | 交易所成交时间；写入端输入 Unix 毫秒，QuestDB 查询结果按时间戳表示 |
 | `exchange` | `SYMBOL` | 小写交易所 ID，如 `binance`、`kucoin` |
 | `symbol` | `SYMBOL` | CCXT 统一交易对，如 `BTC/USDT` |
 | `side` | `SYMBOL` | `buy` 或 `sell` |
 | `price` | `DOUBLE` | 成交价格 |
 | `quantity` | `DOUBLE` | 基础资产成交数量 |
-| `trade_id` | `STRING` | 交易所成交 ID；不要假定它可转换为数值 |
+| `trade_id` | `STRING` | 交易所成交 ID；不要假定它可转换为数值。Binance 存的是原始成交 ID，不是聚合成交（aggTrades）ID |
 
-注意：QuestDB 写入路径没有显式去重。读取方需要去重时，可按业务语义使用 `(exchange, symbol, trade_id)`；不要只按 `ts` 去重，同一毫秒可能有多笔成交。
+表按 `(ts, exchange, symbol, trade_id)` 去重，重复写入同一笔成交不会产生新行。读取方不要只按 `ts` 去重，同一毫秒可能有多笔成交。
 
 ### `{market}_orderbook_delta`：订单簿档位增量
 
-每一行表示一个价格档位在该次持久化中的状态。一次持久化通常产生多行，且这些行共享同一个 `timestamp` 和 `sequence`。写入节奏由 `ORDERBOOK_PERSIST_INTERVAL_MS` 控制（默认 1000ms），完整快照间隔由 `ORDERBOOK_FULL_SNAPSHOT_INTERVAL_MS` 控制（默认 60000ms）。
+每一行表示一个价格档位在该次持久化中的状态。一次持久化通常产生多行，且这些行共享同一个 `ts` 和 `sequence`，不同帧的 `ts` 一定不同。写入节奏由 `ORDERBOOK_PERSIST_INTERVAL_MS` 控制（默认 1000ms），完整快照间隔由 `ORDERBOOK_FULL_SNAPSHOT_INTERVAL_MS` 控制（默认 60000ms）。
 
 | 字段 | QuestDB 类型 | 含义 |
 | --- | --- | --- |
-| `timestamp` | `TIMESTAMP` | 消息时间；写入端输入 Unix 毫秒 |
+| `ts` | `TIMESTAMP` | 该帧盘口的交易所时间，毫秒精度 |
 | `exchange` | `SYMBOL` | 小写交易所 ID |
 | `symbol` | `SYMBOL` | CCXT 统一交易对，如 `BTC/USDT` |
 | `side` | `SYMBOL` | `ask`（卖盘）或 `bid`（买盘） |
@@ -102,10 +102,12 @@ QuestDB 表由 ILP 首次写入时自动创建。以下类型来自当前写入�
 
 读取语义：
 
-- `snapshot` 是服务启动或重新订阅后的完整订单簿，每个价格档位一行。
+- `snapshot` 是完整订单簿，每个价格档位一行。启动后的第一帧以及此后每分钟一帧是 `snapshot`。
 - `delta` 是后续变化，`qty > 0` 表示设置/替换该价格档位数量，`qty = 0` 表示删除。
 - `sequence` 被存为 `DOUBLE`，超大整数可能失去精度；值为 `0` 时不能依赖它排序。
-- 同一毫秒内可能有多次更新。仅按 `timestamp` 排序未必能恢复严格事件顺序；有可靠非零序列号时同时按 `sequence` 排序。
+- 每帧合并一秒内的所有上游更新，所以相邻两帧的 `sequence` 会跳号，不代表丢数据。按 `ts` 排序就是帧的先后顺序。
+- 行情断开期间不写入。两帧相隔明显超过 1 秒，说明这段时间没有录到。
+- 2026 年 12 月下旬之前写入的数据不同：`ts` 是采集电脑的整秒时间（毫秒部分为 0），比交易所时间早 1～2 秒；行情断开期间会重复写入断开前的盘口，这些帧的 `source_update_count = 0`。
 - 重建历史订单簿时，从目标时刻之前最近的一组 `snapshot` 开始，按时间和可用序列依次应用 `delta`。不要把所有历史行直接视为当前挂单。
 - 增量由本地前后两帧的 top-N 比较得出，深度上限为 `CCXT_ORDERBOOK_DEPTH`（可按交易所用 `CCXT_ORDERBOOK_DEPTH_{EXCHANGE}` 覆盖）。档位进出该边界会表现为新增或删除，不代表交易所侧真实撤单。
 
@@ -143,6 +145,14 @@ MySQL 连接读取 `.env` 中两套 `MYSQL_*` 配置；QuestDB SQL 读取可选�
 
 ### 3.2 指定时间窗清洗与成交修复
 
+只想核对并补齐最近几分钟的成交时，用 `scripts/check_and_backfill_questdb_trades.py`，它把缺少的成交直接写入市场分表：
+
+```powershell
+python scripts/check_and_backfill_questdb_trades.py --minutes 10 --exchange binance --symbol BTC/USDT --dry-run
+```
+
+去掉 `--dry-run` 才会写入。Binance 按原始成交 ID 逐页下载，每页间隔 1.5 秒，避免占用采集程序的请求额度；成交密集时用 `--max-pages` 放宽默认的 100 页上限。合约需要在 `.env` 中设置 `BINANCE_API_KEY`。
+
 `scripts/reconcile_market_data.py` 按 UTC 时间窗对账 CCXT 与 QuestDB 成交，同时审计 MySQL 遗留表，并把 QuestDB 订单簿分为可信、可疑和不可恢复区间。默认模式是只读 dry-run：
 
 ```powershell
@@ -168,9 +178,9 @@ python scripts/reconcile_market_data.py `
 
 订单簿缺口无法通过交易所接口回溯，因此处理原则是：
 
-- `trusted`：从有效完整 snapshot 开始，序列与重放结果可信。
-- `suspect`：序列缺失、为零或顺序存在歧义，保留但默认不作为严格回放数据。
-- `unrecoverable`：存在序列缺口、倒退、非法帧或 crossed book；缺口后的 delta 不再套用到旧状态。
+- `trusted`：从有效完整 snapshot 开始，帧连续，重放结果可信。
+- `suspect`：序列缺失或为零，保留但默认不作为严格回放数据。
+- `unrecoverable`：两帧相隔超过 5 秒、序列倒退、非法帧、crossed book，或者 delta 删除了不存在的档位（说明中间丢过帧）；之后的 delta 不再套用到旧状态。
 - 只有后续有效完整 snapshot 才能重新进入 `trusted`，不会插值或根据成交数据猜测挂单。
 
 退出码为：`0` 无问题或修复成功，`1` dry-run 发现可修复项或可疑区间，`2` 参数错误，`3` 源不完整、订单簿不可恢复或成交冲突，`4` 网络、数据库或报告运行错误。报告写入 `reports/data-reconciliation/`。
@@ -193,17 +203,17 @@ SELECT * FROM table_columns('binance_btc_usdt_spot_trades');
 SELECT * FROM table_columns('binance_btc_usdt_spot_orderbook_delta');
 
 -- 查看覆盖时间和行数
-SELECT min(timestamp), max(timestamp), count() FROM "binance_btc_usdt_spot_trades";
-SELECT min(timestamp), max(timestamp), count() FROM "binance_btc_usdt_spot_orderbook_delta";
+SELECT min(ts), max(ts), count() FROM "binance_btc_usdt_spot_trades";
+SELECT min(ts), max(ts), count() FROM "binance_btc_usdt_spot_orderbook_delta";
 ```
 
 ### 4.2 读取逐笔成交
 
 ```sql
-SELECT timestamp, exchange, symbol, side, price, quantity, trade_id
+SELECT ts, exchange, symbol, side, price, quantity, trade_id
 FROM "binance_btc_usdt_spot_trades"
-WHERE timestamp IN '2026-07-19T00:00:00Z;2026-07-19T01:00:00Z'
-ORDER BY timestamp
+WHERE ts >= '2026-07-19T00:00:00Z' AND ts < '2026-07-19T01:00:00Z'
+ORDER BY ts
 LIMIT 10000;
 ```
 
@@ -211,24 +221,24 @@ LIMIT 10000;
 
 ```sql
 SELECT
-  timestamp,
+  ts,
   first(price) AS open,
   max(price) AS high,
   min(price) AS low,
   last(price) AS close,
   sum(quantity) AS volume
 FROM "binance_btc_usdt_spot_trades"
-WHERE timestamp IN '2026-07-19T00:00:00Z;2026-07-19T01:00:00Z'
+WHERE ts >= '2026-07-19T00:00:00Z' AND ts < '2026-07-19T01:00:00Z'
 SAMPLE BY 1m ALIGN TO CALENDAR;
 ```
 
 ### 4.3 读取订单簿事件
 
 ```sql
-SELECT timestamp, exchange, symbol, side, update_type, price, qty, sequence
+SELECT ts, exchange, symbol, side, update_type, price, qty, sequence
 FROM "binance_btc_usdt_spot_orderbook_delta"
-WHERE timestamp IN '2026-07-19T00:00:00Z;2026-07-19T00:05:00Z'
-ORDER BY timestamp, sequence
+WHERE ts >= '2026-07-19T00:00:00Z' AND ts < '2026-07-19T00:05:00Z'
+ORDER BY ts
 LIMIT 100000;
 ```
 
@@ -239,7 +249,7 @@ SELECT *
 FROM (
   SELECT *
   FROM "binance_btc_usdt_spot_orderbook_delta"
-  LATEST ON timestamp PARTITION BY exchange, symbol, side, price
+  LATEST ON ts PARTITION BY exchange, symbol, side, price
 )
 WHERE qty > 0;
 ```
@@ -249,13 +259,13 @@ WHERE qty > 0;
 PowerShell 中获取 JSON：
 
 ```powershell
-curl.exe --get --data-urlencode "query=SELECT * FROM binance_btc_usdt_spot_trades ORDER BY timestamp DESC LIMIT 10" http://localhost:9000/exec
+curl.exe --get --data-urlencode "query=SELECT * FROM binance_btc_usdt_spot_trades ORDER BY ts DESC LIMIT 10" http://localhost:9000/exec
 ```
 
 导出 CSV：
 
 ```powershell
-curl.exe --get --data-urlencode "query=SELECT * FROM binance_btc_usdt_spot_trades WHERE timestamp IN '2026-07-19T00:00:00Z;2026-07-19T01:00:00Z' ORDER BY timestamp" http://localhost:9000/exp --output trades.csv
+curl.exe --get --data-urlencode "query=SELECT * FROM binance_btc_usdt_spot_trades WHERE ts >= '2026-07-19T00:00:00Z' AND ts < '2026-07-19T01:00:00Z' ORDER BY ts" http://localhost:9000/exp --output trades.csv
 ```
 
 程序化读取大量数据时优先使用 PostgreSQL 协议并采用流式/分批读取；HTTP `/exec` 更适合元数据和小结果集，`/exp` 适合受限范围的 CSV 导出。
