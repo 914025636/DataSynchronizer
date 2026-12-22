@@ -51,16 +51,13 @@ CREATE TABLE IF NOT EXISTS orderbook_quality_intervals (
 -- SELECT * FROM "binance_btc_usdt_spot_trades"
 -- UNION ALL
 -- SELECT r.timestamp, r.exchange, r.symbol, r.side, r.price, r.quantity, r.trade_id
--- FROM trades_repair r
--- WHERE r.exchange = 'binance' AND r.symbol = 'BTC/USDT'
---   AND NOT EXISTS (
---     SELECT 1 FROM "binance_btc_usdt_spot_trades" t
---     WHERE t.trade_id = r.trade_id
---   );
+-- FROM (SELECT * FROM trades_repair WHERE exchange = 'binance' AND symbol = 'BTC/USDT') r
+-- LEFT JOIN "binance_btc_usdt_spot_trades" t ON t.trade_id = r.trade_id
+-- WHERE t.trade_id IS NULL;
 --
 -- SELECT d.*
 -- FROM "binance_btc_usdt_spot_orderbook_delta" d
 -- JOIN orderbook_quality_intervals q
 --   ON q.exchange = d.exchange AND q.symbol = d.symbol
 --  AND q.status = 'trusted'
---  AND d.timestamp >= q.timestamp AND d.timestamp < q.end_timestamp;
+--  AND d.ts >= q.timestamp AND d.ts < q.end_timestamp;

@@ -1,12 +1,17 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 from typing import Dict, Iterable, List, Optional, Tuple
 
 from .models import OrderbookFrame, QualityInterval, QualityStatus
 
 
 Book = Dict[str, Dict[float, float]]
+
+# The recorder merges the changes of a second into one frame, so sequences jump between frames and only
+# their spacing shows an interruption
+MAX_FRAME_GAP_MS = 5_000
 
 
 def classify_orderbook_intervals(frames: Iterable[OrderbookFrame]) -> Tuple[QualityInterval, ...]:
@@ -20,6 +25,7 @@ def classify_orderbook_intervals(frames: Iterable[OrderbookFrame]) -> Tuple[Qual
     interval_start = ordered[0].timestamp
     interval_start_sequence: Optional[int] = None
     previous_sequence: Optional[int] = None
+    previous_frame: Optional[OrderbookFrame] = None
     book: Book = {"ask": {}, "bid": {}}
 
     def transition(frame: OrderbookFrame, new_status: QualityStatus, new_reason: str) -> None:
@@ -45,6 +51,10 @@ def classify_orderbook_intervals(frames: Iterable[OrderbookFrame]) -> Tuple[Qual
         interval_start_sequence = frame.sequence
 
     for frame in ordered:
+        if previous_frame is not None and frame.timestamp - previous_frame.timestamp > MAX_FRAME_GAP_MS:
+            after_previous = replace(previous_frame, timestamp=previous_frame.timestamp + 1)
+            transition(after_previous, QualityStatus.UNRECOVERABLE, "recording_gap")
+        previous_frame = frame
         frame_error = _validate_frame(frame)
         is_snapshot = frame.update_type == "snapshot"
 
@@ -77,16 +87,15 @@ def classify_orderbook_intervals(frames: Iterable[OrderbookFrame]) -> Tuple[Qual
             continue
         if frame.sequence in (None, 0) or frame.ambiguous:
             transition(frame, QualityStatus.SUSPECT, "sequence_unknown")
-        elif previous_sequence not in (None, 0):
-            if frame.sequence <= previous_sequence:
-                transition(frame, QualityStatus.UNRECOVERABLE, "sequence_regression")
-            elif frame.sequence != previous_sequence + 1:
-                transition(frame, QualityStatus.UNRECOVERABLE, "sequence_gap")
+        elif previous_sequence not in (None, 0) and frame.sequence <= previous_sequence:
+            transition(frame, QualityStatus.UNRECOVERABLE, "sequence_regression")
 
         if status != QualityStatus.UNRECOVERABLE:
+            # The recorder removes only levels it has written before
+            removes_unknown = any(level.quantity == 0 and level.price not in book[level.side] for level in frame.levels)
             candidate = {side: levels.copy() for side, levels in book.items()}
             _apply_levels(candidate, frame)
-            book_error = _validate_book(candidate, require_both_sides=True)
+            book_error = "missing_frame" if removes_unknown else _validate_book(candidate, require_both_sides=True)
             if book_error is not None:
                 transition(frame, QualityStatus.UNRECOVERABLE, book_error)
                 book = _empty_book()
@@ -111,6 +120,10 @@ def clip_quality_intervals(
     intervals: Iterable[QualityInterval], start_timestamp: int, end_timestamp: int
 ) -> Tuple[QualityInterval, ...]:
     source = list(intervals)
+    if source and source[0].start_timestamp > start_timestamp:
+        source.insert(0, _unrecorded(start_timestamp, source[0].start_timestamp))
+    if source and end_timestamp - source[-1].end_timestamp > MAX_FRAME_GAP_MS:
+        source.append(_unrecorded(source[-1].end_timestamp, end_timestamp))
     clipped = []
     for index, interval in enumerate(source):
         clipped_start = max(interval.start_timestamp, start_timestamp)
@@ -129,6 +142,10 @@ def clip_quality_intervals(
                 )
             )
     return tuple(clipped)
+
+
+def _unrecorded(start_timestamp: int, end_timestamp: int) -> QualityInterval:
+    return QualityInterval(start_timestamp, end_timestamp, QualityStatus.UNRECOVERABLE, "recording_gap")
 
 
 def _empty_book() -> Book:

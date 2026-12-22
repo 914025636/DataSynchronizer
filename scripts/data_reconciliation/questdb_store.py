@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from datetime import datetime, timezone
 from typing import Any, Iterable, List, Sequence, Tuple
 
@@ -8,10 +9,11 @@ from .questdb_table_names import questdb_market_tables, quote_identifier
 
 
 def fetch_trades(client: Any, exchange: str, symbol: str, start_ms: int, end_ms: int) -> Tuple[Trade, ...]:
-    table = quote_identifier(questdb_market_tables(exchange, symbol).trades_table)
+    table = questdb_market_tables(exchange, symbol).trades_table
+    time_column = _time_column(client, table)
     rows = client.query(
-        f"SELECT timestamp, exchange, symbol, trade_id, side, price, quantity FROM {table} "
-        "WHERE exchange = %s AND symbol = %s AND timestamp >= %s AND timestamp < %s ORDER BY timestamp",
+        f"SELECT {time_column}, exchange, symbol, trade_id, side, price, quantity FROM {quote_identifier(table)} "
+        f"WHERE exchange = %s AND symbol = %s AND {time_column} >= %s AND {time_column} < %s ORDER BY {time_column}",
         (exchange, symbol, _utc_datetime(start_ms), _utc_datetime(end_ms)),
     )
     return tuple(
@@ -21,17 +23,19 @@ def fetch_trades(client: Any, exchange: str, symbol: str, start_ms: int, end_ms:
 
 
 def fetch_orderbook_frames(client: Any, exchange: str, symbol: str, start_ms: int, end_ms: int) -> Tuple[OrderbookFrame, ...]:
-    table = quote_identifier(questdb_market_tables(exchange, symbol).orderbook_delta_table)
+    table_name = questdb_market_tables(exchange, symbol).orderbook_delta_table
+    table = quote_identifier(table_name)
+    time_column = _time_column(client, table_name)
     anchor_rows = client.query(
-        f"SELECT max(timestamp) FROM {table} WHERE exchange = %s AND symbol = %s "
-        "AND update_type = 'snapshot' AND timestamp < %s",
+        f"SELECT max({time_column}) FROM {table} WHERE exchange = %s AND symbol = %s "
+        f"AND update_type = 'snapshot' AND {time_column} < %s",
         (exchange, symbol, _utc_datetime(start_ms)),
     )
     anchor = anchor_rows[0][0] if anchor_rows and anchor_rows[0][0] is not None else _utc_datetime(start_ms)
     rows = client.query(
-        f"SELECT timestamp, update_type, sequence, side, price, qty FROM {table} "
-        "WHERE exchange = %s AND symbol = %s AND timestamp >= %s AND timestamp < %s "
-        "ORDER BY timestamp, sequence",
+        f"SELECT {time_column}, update_type, sequence, side, price, qty FROM {table} "
+        f"WHERE exchange = %s AND symbol = %s AND {time_column} >= %s AND {time_column} < %s "
+        f"ORDER BY {time_column}, sequence",
         (exchange, symbol, anchor, _utc_datetime(end_ms)),
     )
     frames: List[OrderbookFrame] = []
@@ -76,11 +80,12 @@ def insert_missing_trades(client: Any, trades: Sequence[Trade]) -> int:
         elif stored.payload != trade.payload:
             raise RuntimeError(f"QuestDB contains conflicting payload for trade id {trade.trade_id}")
 
-    table = quote_identifier(questdb_market_tables(exchange, symbol).trades_table)
+    table = questdb_market_tables(exchange, symbol).trades_table
+    time_column = _time_column(client, table)
     for trade in pending:
         _execute(
             client,
-            f"INSERT INTO {table} (timestamp, exchange, symbol, trade_id, side, price, quantity) "
+            f"INSERT INTO {quote_identifier(table)} ({time_column}, exchange, symbol, trade_id, side, price, quantity) "
             "VALUES (%s, %s, %s, %s, %s, %s, %s)",
             (_utc_datetime(trade.timestamp), trade.exchange, trade.symbol, trade.trade_id, trade.side, trade.price, trade.quantity),
         )
@@ -133,8 +138,8 @@ def insert_repairs(client: Any, trades: Sequence[Trade], run_id: str) -> int:
             (_utc_datetime(trade.timestamp), trade.exchange, trade.symbol, trade.trade_id, trade.side, trade.price, trade.quantity, run_id, fetched_at),
         )
     _commit(client)
-    staged = client.query("SELECT count() FROM trades_repair_staging WHERE run_id = %s", (run_id,))[0][0]
-    if int(staged) != len(pending):
+    staged = _wait_for_staged_rows(client, run_id, len(pending))
+    if staged != len(pending):
         raise RuntimeError(f"Staging validation failed: expected {len(pending)}, found {staged}")
     for trade in pending:
         _execute(
@@ -144,6 +149,16 @@ def insert_repairs(client: Any, trades: Sequence[Trade], run_id: str) -> int:
         )
     _commit(client)
     return len(pending)
+
+
+def _wait_for_staged_rows(client: Any, run_id: str, expected: int, timeout_seconds: float = 30) -> int:
+    # QuestDB makes committed rows visible in the background
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        staged = int(client.query("SELECT count() FROM trades_repair_staging WHERE run_id = %s", (run_id,))[0][0])
+        if staged >= expected or time.monotonic() >= deadline:
+            return staged
+        time.sleep(0.2)
 
 
 def insert_quality_intervals(
@@ -173,6 +188,14 @@ def insert_quality_intervals(
         count += 1
     _commit(client)
     return count
+
+
+def _time_column(client: Any, table: str) -> str:
+    # "ts" in tables the recorder creates, "timestamp" in older ones that QuestDB created by itself
+    rows = client.query("SELECT designatedTimestamp FROM tables() WHERE table_name = %s", (table,))
+    if not rows:
+        raise RuntimeError(f"QuestDB has no table {table}")
+    return quote_identifier(str(rows[0][0]))
 
 
 def _execute(client: Any, sql: str, params: Sequence[Any] = ()) -> None:

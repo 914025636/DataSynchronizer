@@ -1,13 +1,16 @@
 import os
 import sys
 import unittest
+from unittest import mock
+from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, os.path.dirname(__file__))
 
 from data_reconciliation.models import Trade
-from data_reconciliation.ccxt_trades import fetch_trade_window
+from data_reconciliation import ccxt_trades, questdb_store
+from data_reconciliation.ccxt_trades import TradeFetchError, fetch_trade_window
 from data_reconciliation.mysql_audit import legacy_table_name
-from data_reconciliation.questdb_store import fetch_trades, insert_missing_trades
+from data_reconciliation.questdb_store import fetch_orderbook_frames, fetch_trades, insert_missing_trades, insert_repairs
 from data_reconciliation.questdb_table_names import (
     questdb_market_tables,
     questdb_orderbook_delta_table_name,
@@ -20,6 +23,138 @@ from reconcile_market_data import parse_utc_milliseconds
 
 def trade(trade_id, timestamp=1, price=100.0):
     return Trade(timestamp, "binance", "BTC/USDT", trade_id, "buy", price, 1.0)
+
+
+class FakeQuestDB:
+    """Answers the lookup of the time column, and every other query with the given rows."""
+
+    def __init__(self, time_column="ts", rows=()):
+        self.time_column = time_column
+        self.rows = list(rows)
+        self.queries = []
+        self.inserts = []
+        self.commits = 0
+        self.connection = self
+
+    def query(self, sql, params=()):
+        if "FROM tables()" in sql:
+            return [(self.time_column,)]
+        self.queries.append(sql)
+        return self.rows
+
+    def cursor(self):
+        return self
+
+    def execute(self, sql, params=()):
+        self.inserts.append((sql, params))
+
+    def close(self):
+        pass
+
+    def commit(self):
+        self.commits += 1
+
+
+class FakeBinance:
+    """Serves raw trades by ID, and by time only aggregates of two raw trades each."""
+
+    has = {"fetchTrades": True}
+    urls = {"api": {"public": "https://api.binance.com/api/v3"}}
+
+    def __init__(self, times, api_key=None):
+        self.times = times
+        self.apiKey = api_key
+        self.markets = {
+            "BTC/USDT": {"spot": True, "id": "BTCUSDT"},
+            "BTC/USDT:USDT": {"swap": True, "linear": True, "id": "BTCUSDT"},
+        }
+        self.requested_ids = []
+
+    def load_markets(self):
+        return self.markets
+
+    def publicGetAggTrades(self, query):
+        ids = sorted(self.times)
+        aggregates = [{"a": index, "f": first, "T": self.times[first]} for index, first in enumerate(ids[::2])]
+        return [item for item in aggregates if query["startTime"] <= item["T"] <= query["endTime"]][: query["limit"]]
+
+    fapiPublicGetAggTrades = publicGetAggTrades
+
+    def fapiPublicGetHistoricalTrades(self, query):
+        self.requested_ids.append(query["fromId"])
+        return [
+            {"id": trade_id, "time": self.times[trade_id], "price": "10.5", "qty": "2", "isBuyerMaker": trade_id % 2 == 0}
+            for trade_id in sorted(self.times)
+            if trade_id >= query["fromId"]
+        ][: query["limit"]]
+
+    def fetch(self, url):
+        query = {key: values[0] for key, values in parse_qs(urlsplit(url).query).items()}
+        assert urlsplit(url).path == "/api/v3/historicalTrades" and query["symbol"] == "BTCUSDT"
+        return self.fapiPublicGetHistoricalTrades({"fromId": int(query["fromId"]), "limit": int(query["limit"])})
+
+
+class BinanceRawTradeTests(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.object(ccxt_trades, "BINANCE_PAGE_DELAY_SECONDS", 0)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_pages_raw_trades_by_id_until_after_the_window(self):
+        # One trade per second, IDs 100-139
+        exchange = FakeBinance({trade_id: trade_id * 1000 for trade_id in range(100, 140)})
+
+        result = fetch_trade_window(exchange, "binance", "BTC/USDT", 110_500, 118_500, limit=7)
+
+        self.assertEqual([item.trade_id for item in result.trades], [str(trade_id) for trade_id in range(111, 119)])
+        self.assertEqual(result.trades[0], Trade(111_000, "binance", "BTC/USDT", "111", "buy", 10.5, 2.0))
+        self.assertEqual(result.trades[1].side, "sell")
+        self.assertTrue(result.evidence.source_complete)
+        self.assertEqual(exchange.requested_ids, [106, 113, 120])
+
+    def test_is_complete_at_the_newest_trade(self):
+        exchange = FakeBinance({trade_id: trade_id * 1000 for trade_id in range(100, 110)})
+
+        result = fetch_trade_window(exchange, "binance", "BTC/USDT", 105_000, 200_000)
+
+        self.assertEqual([item.trade_id for item in result.trades], ["105", "106", "107", "108", "109"])
+        self.assertTrue(result.evidence.source_complete)
+
+    def test_does_not_claim_completeness_without_evidence(self):
+        exchange = FakeBinance({trade_id: trade_id * 1000 for trade_id in range(100, 140)})
+
+        unfinished = fetch_trade_window(exchange, "binance", "BTC/USDT", 110_000, 130_000, limit=5, max_pages=2)
+        empty = fetch_trade_window(exchange, "binance", "BTC/USDT", 300_000, 400_000)
+
+        self.assertFalse(unfinished.evidence.source_complete)
+        self.assertEqual(unfinished.evidence.reason, "max_pages_reached")
+        self.assertFalse(empty.evidence.source_complete)
+        self.assertEqual(empty.evidence.reason, "no_trades_in_window")
+
+    def test_spot_pages_must_not_skip_ids_but_contract_pages_may(self):
+        times = {trade_id: trade_id * 1000 for trade_id in range(100, 140) if trade_id != 112}
+
+        with self.assertRaisesRegex(TradeFetchError, "in order"):
+            fetch_trade_window(FakeBinance(times), "binance", "BTC/USDT", 110_000, 115_000)
+
+        result = fetch_trade_window(FakeBinance(times, "key"), "binance", "BTC/USDT:USDT", 110_000, 115_000)
+        self.assertEqual([item.trade_id for item in result.trades], ["110", "111", "113", "114"])
+        self.assertTrue(result.evidence.source_complete)
+
+    def test_contracts_need_an_api_key(self):
+        with self.assertRaisesRegex(TradeFetchError, "BINANCE_API_KEY"):
+            fetch_trade_window(FakeBinance({100: 100_000}), "binance", "BTC/USDT:USDT", 100_000, 110_000)
+
+    def test_stops_at_a_rate_limit_and_retries_other_errors(self):
+        class RateLimitExceeded(Exception):
+            pass
+
+        for error, attempts in ((RateLimitExceeded("429"), 1), (ConnectionError("reset"), 3)):
+            exchange = FakeBinance({trade_id: trade_id * 1000 for trade_id in range(100, 140)})
+            exchange.fetch = mock.Mock(side_effect=error)
+            with mock.patch.object(ccxt_trades.time, "sleep"), self.assertRaises(TradeFetchError):
+                fetch_trade_window(exchange, "binance", "BTC/USDT", 110_000, 115_000)
+            self.assertEqual(exchange.fetch.call_count, attempts)
 
 
 class TradeReconciliationTests(unittest.TestCase):
@@ -76,7 +211,7 @@ class TradeReconciliationTests(unittest.TestCase):
                     ]
                 return [{"timestamp": 200, "id": "3", "side": "buy", "price": 12, "amount": 1}]
 
-        result = fetch_trade_window(FakeExchange(), "binance", "BTC/USDT", 100, 200, limit=3)
+        result = fetch_trade_window(FakeExchange(), "gate", "BTC/USDT", 100, 200, limit=3)
 
         self.assertTrue(result.evidence.source_complete)
         self.assertEqual([item.trade_id for item in result.trades], ["1", "2"])
@@ -132,7 +267,7 @@ class TradeReconciliationTests(unittest.TestCase):
             def fetch_trades(self, symbol, since, limit, params):
                 return []
 
-        result = fetch_trade_window(EmptyExchange(), "binance", "BTC/USDT", 100, 200)
+        result = fetch_trade_window(EmptyExchange(), "gate", "BTC/USDT", 100, 200)
 
         self.assertFalse(result.evidence.source_complete)
         self.assertEqual(result.evidence.reason, "empty_first_page_does_not_prove_history_complete")
@@ -155,67 +290,48 @@ class TradeReconciliationTests(unittest.TestCase):
         )
         self.assertLessEqual(len(questdb_orderbook_delta_table_name("exchange.with.dot", "LONG/" * 80)), 127)
 
-    def test_fetches_trades_from_the_market_table(self):
-        class RecordingClient:
-            def __init__(self):
-                self.sql = ""
-
-            def query(self, sql, params=()):
-                self.sql = sql
-                return []
-
-        client = RecordingClient()
-        self.assertEqual(fetch_trades(client, "binance", "BTC/USDT", 100, 200), ())
-        self.assertIn('FROM "binance_btc_usdt_spot_trades"', client.sql)
+    def test_reads_market_tables_by_their_own_time_column(self):
+        for time_column in ("ts", "timestamp"):
+            client = FakeQuestDB(time_column)
+            self.assertEqual(fetch_trades(client, "binance", "BTC/USDT", 100, 200), ())
+            self.assertEqual(fetch_orderbook_frames(client, "binance", "BTC/USDT", 100, 200), ())
+            trades_sql, anchor_sql, frames_sql = client.queries
+            self.assertIn(f'SELECT "{time_column}", exchange', trades_sql)
+            self.assertIn('FROM "binance_btc_usdt_spot_trades"', trades_sql)
+            self.assertTrue(trades_sql.endswith(f'ORDER BY "{time_column}"'))
+            self.assertIn(f'SELECT max("{time_column}") FROM "binance_btc_usdt_spot_orderbook_delta"', anchor_sql)
+            self.assertIn(f'SELECT "{time_column}", update_type', frames_sql)
 
     def test_inserts_only_trades_still_missing_from_questdb(self):
-        class RecordingCursor:
-            def __init__(self, statements):
-                self.statements = statements
-
-            def execute(self, sql, params=()):
-                self.statements.append((sql, params))
-
-            def close(self):
-                pass
-
-        class RecordingConnection:
-            def __init__(self, statements):
-                self.statements = statements
-                self.commits = 0
-
-            def cursor(self):
-                return RecordingCursor(self.statements)
-
-            def commit(self):
-                self.commits += 1
-
-        class RecordingClient:
-            def __init__(self):
-                self.statements = []
-                self.connection = RecordingConnection(self.statements)
-
-            def query(self, sql, params=()):
-                return [(1, "binance", "BTC/USDT", "1", "buy", 100.0, 1.0)]
-
-        client = RecordingClient()
+        client = FakeQuestDB(rows=[(1, "binance", "BTC/USDT", "1", "buy", 100.0, 1.0)])
         inserted = insert_missing_trades(client, (trade("1"), trade("2", timestamp=2)))
 
         self.assertEqual(inserted, 1)
-        self.assertEqual(len(client.statements), 1)
-        self.assertIn('INSERT INTO "binance_btc_usdt_spot_trades"', client.statements[0][0])
-        self.assertEqual(client.statements[0][1][3], "2")
-        self.assertEqual(client.connection.commits, 1)
+        self.assertEqual(len(client.inserts), 1)
+        sql, values = client.inserts[0]
+        self.assertIn('INSERT INTO "binance_btc_usdt_spot_trades" ("ts", exchange', sql)
+        self.assertEqual(values[3], "2")
+        self.assertEqual(client.commits, 1)
+
+    def test_waits_until_staged_repairs_are_visible(self):
+        client = FakeQuestDB()
+        staged_counts = iter([0, 0, 2])
+
+        def query(sql, params=()):
+            return [(next(staged_counts),)] if "count()" in sql else []
+
+        client.query = query
+        with mock.patch.object(questdb_store.time, "sleep"):
+            inserted = insert_repairs(client, (trade("1"), trade("2", timestamp=2)), "run")
+
+        self.assertEqual(inserted, 2)
+        self.assertEqual([sql.split()[2] for sql, _ in client.inserts], ["trades_repair_staging"] * 2 + ["trades_repair"] * 2)
 
     def test_refuses_conflicting_trade_when_backfilling(self):
-        class ConflictClient:
-            connection = None
-
-            def query(self, sql, params=()):
-                return [(1, "binance", "BTC/USDT", "1", "buy", 101.0, 1.0)]
-
+        client = FakeQuestDB(rows=[(1, "binance", "BTC/USDT", "1", "buy", 101.0, 1.0)])
         with self.assertRaisesRegex(RuntimeError, "conflicting payload"):
-            insert_missing_trades(ConflictClient(), (trade("1"),))
+            insert_missing_trades(client, (trade("1"),))
+        self.assertEqual(client.inserts, [])
 
 
 if __name__ == "__main__":

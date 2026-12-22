@@ -74,7 +74,9 @@ def main(argv: Optional[Sequence[str]] = None, now_ms: Optional[int] = None) -> 
     client = None
     exchange_api = None
     try:
-        exchange_api = create_exchange(args.exchange, environment.get("CCXT_HTTPS_PROXY"))
+        exchange_api = create_exchange(
+            args.exchange, args.symbol, environment.get("CCXT_HTTPS_PROXY"), environment.get("BINANCE_API_KEY")
+        )
         fetched = fetch_trade_window(
             exchange_api,
             args.exchange,

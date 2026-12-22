@@ -49,17 +49,18 @@ class AuditMarketDataTests(unittest.TestCase):
 
             def query(self, sql, params=()):
                 self.queries.append(sql)
-                if sql == "SELECT table_name FROM tables()":
+                if "FROM tables()" in sql:
                     return [
-                        ("market_data_catalog",),
-                        ("binance_btc_usdt_spot_trades",),
-                        ("binance_btc_usdt_spot_orderbook_delta",),
-                        ("trades",),
-                        ("orderbook_delta",),
+                        ("market_data_catalog", "timestamp"),
+                        ("binance_btc_usdt_spot_trades", "ts"),
+                        # Created by an older version
+                        ("binance_btc_usdt_spot_orderbook_delta", "timestamp"),
+                        ("trades", "timestamp"),
+                        ("orderbook_delta", "timestamp"),
                     ]
                 if "LATEST ON timestamp" in sql:
                     return [("binance", "BTC/USDT", "binance_btc_usdt_spot_trades", "binance_btc_usdt_spot_orderbook_delta")]
-                if "min(timestamp)" in sql:
+                if "SELECT count(), min(" in sql:
                     return [(1, "start", "end")]
                 return [(0,)]
 
@@ -69,7 +70,10 @@ class AuditMarketDataTests(unittest.TestCase):
         self.assertTrue(any(item.table == "binance_btc_usdt_spot_trades" and item.check == "summary" for item in findings))
         self.assertTrue(any(item.table == "binance_btc_usdt_spot_orderbook_delta" and item.check == "summary" for item in findings))
         self.assertEqual(sum(item.check == "legacy_table" for item in findings), 2)
-        self.assertTrue(any('FROM "binance_btc_usdt_spot_trades"' in sql for sql in client.queries))
+        self.assertIn('SELECT count(), min("ts"), max("ts") FROM "binance_btc_usdt_spot_trades"', client.queries)
+        self.assertIn(
+            'SELECT count(), min("timestamp"), max("timestamp") FROM "binance_btc_usdt_spot_orderbook_delta"', client.queries
+        )
 
 
 if __name__ == "__main__":

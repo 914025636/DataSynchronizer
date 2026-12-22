@@ -210,9 +210,9 @@ def connect_questdb(host: str, port: int, user: str, password: str, database: st
     return DBClient(connection, "psycopg")
 
 
-def audit_questdb_table(client: DBClient, table: str, kind: str) -> List[AuditResult]:
+def audit_questdb_table(client: DBClient, table: str, kind: str, time_column: str) -> List[AuditResult]:
     identifier = quote_identifier(table)
-    summary = client.query(f"SELECT count(), min(timestamp), max(timestamp) FROM {identifier}")[0]
+    summary = client.query(f"SELECT count(), min({time_column}), max({time_column}) FROM {identifier}")[0]
     findings = [AuditResult("questdb", "qdb", table, "summary", "info", int(summary[0]), f"time={summary[1]}..{summary[2]}")]
     if kind == "trades":
         invalid_numeric = client.query(
@@ -225,7 +225,7 @@ def audit_questdb_table(client: DBClient, table: str, kind: str) -> List[AuditRe
         duplicate = client.query(
             "SELECT COALESCE(sum(duplicates), 0) FROM ("
             f"SELECT count() - 1 duplicates FROM {identifier} "
-            "GROUP BY timestamp, exchange, symbol, side, price, quantity, trade_id)"
+            f"GROUP BY {time_column}, exchange, symbol, side, price, quantity, trade_id)"
         )[0][0]
         findings.append(result("questdb", "qdb", table, "invalid_price_quantity", int(invalid_numeric)))
         findings.append(result("questdb", "qdb", table, "invalid_trade_id", int(invalid_trade_id)))
@@ -244,7 +244,8 @@ def audit_questdb_table(client: DBClient, table: str, kind: str) -> List[AuditRe
 
 
 def audit_questdb(client: DBClient) -> List[AuditResult]:
-    tables = {str(row[0]) for row in client.query("SELECT table_name FROM tables()")}
+    # The time column is "ts" in tables the recorder creates and "timestamp" in older ones
+    tables = {str(row[0]): str(row[1]) for row in client.query("SELECT table_name, designatedTimestamp FROM tables()")}
     findings: List[AuditResult] = []
     if "market_data_catalog" not in tables:
         return [AuditResult("questdb", "qdb", "market_data_catalog", "table_exists", "fail", 1, "table not found")]
@@ -262,7 +263,7 @@ def audit_questdb(client: DBClient) -> List[AuditResult]:
             elif table not in tables:
                 findings.append(AuditResult("questdb", "qdb", table, "table_exists", "fail", 1, "table not found"))
             else:
-                findings.extend(audit_questdb_table(client, table, kind))
+                findings.extend(audit_questdb_table(client, table, kind, quote_identifier(tables[table])))
 
     for legacy_table in ("trades", "orderbook_delta"):
         if legacy_table in tables:
