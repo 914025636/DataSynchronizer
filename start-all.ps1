@@ -9,17 +9,37 @@ $ErrorActionPreference = 'Stop'
 $projectDirectory = if ($PSScriptRoot) { $PSScriptRoot } else { 'D:\Git\DataSynchronizer' }
 Write-Host "[DEBUG] projectDirectory = $projectDirectory"
 if (-not $QuestDBDataDir) { $QuestDBDataDir = Join-Path $projectDirectory 'qdbroot' }
-$mutex = [System.Threading.Mutex]::new($false, 'Local\DataSynchronizer.start-all')
+$mutex = $null
 $hasMutex = $false
 $roles = @()
+$services = @()
 $guardLog = $null
 $precheckOnly = $FromBatch -and $env:PRECHECK_ONLY -eq '1'
+$stopRequest = Join-Path $projectDirectory 'logs\stop-request'
+
+. (Join-Path $projectDirectory 'scripts\local-services.ps1')
+. (Join-Path $projectDirectory 'scripts\service-guardian.ps1')
 
 function Write-GuardianLog {
     param([string]$Message)
 
     if ($script:guardLog) {
-        Add-Content -LiteralPath $script:guardLog -Encoding UTF8 -Value "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] $Message"
+        # A locked file or a full disk must never stop the collectors.
+        try { Add-Content -LiteralPath $script:guardLog -Encoding UTF8 -Value "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] $Message" }
+        catch { Write-Warning "[supervisor] could not write $($script:guardLog): $($_.Exception.Message)" }
+    }
+}
+
+function Send-StartAlert {
+    param([string]$Option, [string]$Reason)
+
+    $env:START_FAILURE = $Reason
+    Push-Location $script:projectDirectory
+    try { & node.exe 'build\monitor.js' $Option | Out-Null }
+    catch { Write-GuardianLog "[FAIL] alert: $($_.Exception.Message)" }
+    finally {
+        Pop-Location
+        Remove-Item Env:\START_FAILURE -ErrorAction SilentlyContinue
     }
 }
 
@@ -99,19 +119,32 @@ function Start-Role {
 
 Write-Host '[supervisor] starting'
 
+if ($FromBatch -and -not $precheckOnly) {
+    $logDir = New-Item -ItemType Directory -Force -Path (Join-Path $projectDirectory 'logs')
+    $guardLog = Join-Path $logDir.FullName "guardian-$(Get-Date -Format 'yyyy-MM-dd').log"
+}
+
 try {
     try {
+        # Visible in every Windows session, because the startup task runs in a session of its own.
+        $mutex = [System.Threading.Mutex]::new($false, 'Global\DataSynchronizer.start-all')
         $hasMutex = $mutex.WaitOne(0, $false)
     }
     catch [System.Threading.AbandonedMutexException] {
         $hasMutex = $true
     }
+    catch [UnauthorizedAccessException] {
+        # Another account, or the same one with Administrator rights, holds it.
+        $hasMutex = $false
+    }
 
     if (-not $hasMutex) {
         throw 'DataSynchronizer supervisor is already running.'
     }
+    # Left behind when stop.bat found nothing to stop.
+    Remove-Item -LiteralPath $stopRequest -ErrorAction SilentlyContinue
 
-    $managedScripts = @('build/index.js', 'build/stream_worker.js')
+    $managedScripts = @('build/index.js', 'build/stream_worker.js', 'build/monitor.js')
     $conflicts = Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" | Where-Object {
         $commandLine = ([string]$_.CommandLine -replace '\\', '/').ToLowerInvariant()
         $managedScripts | Where-Object { $commandLine.Contains($_) }
@@ -132,6 +165,11 @@ try {
             & "$projectDirectory\start-questdb-docker.ps1"
         } else {
             & "$projectDirectory\start-local-services.ps1" -ScriptRoot $projectDirectory
+        }
+
+        if (-not $precheckOnly) {
+            $servicePorts = Get-LocalServicePorts
+            $services = @(foreach ($name in $servicePorts.Keys) { New-GuardedService $name $servicePorts[$name] })
         }
 
         if (-not (Test-Path "$projectDirectory\node_modules")) {
@@ -155,14 +193,12 @@ try {
         return
     }
 
-    if ($FromBatch) {
-        $logDir = New-Item -ItemType Directory -Force -Path (Join-Path $projectDirectory 'logs')
-        $guardLog = Join-Path $logDir.FullName "guardian-$(Get-Date -Format 'yyyy-MM-dd').log"
-    }
+    # Needs: services a role cannot start without. The producer can keep collecting while Redis or QuestDB is down.
     $roles = @(
-        @{ Name = 'producer'; Script = 'build\index.js'; Mode = $null; Consumer = $null; Process = $null; Restarts = 0; StartedAt = $null; NextStart = $null; StableReset = $false },
-        @{ Name = 'trades'; Script = 'build\stream_worker.js'; Mode = 'trades'; Consumer = 'trades-supervised'; Process = $null; Restarts = 0; StartedAt = $null; NextStart = $null; StableReset = $false },
-        @{ Name = 'orderbook'; Script = 'build\stream_worker.js'; Mode = 'orderbook'; Consumer = 'orderbook-supervised'; Process = $null; Restarts = 0; StartedAt = $null; NextStart = $null; StableReset = $false }
+        @{ Name = 'producer'; Needs = @('mysql'); Script = 'build\index.js'; Mode = $null; Consumer = $null; Process = $null; Restarts = 0; StartedAt = $null; NextStart = $null; StableReset = $false },
+        @{ Name = 'trades'; Needs = @('redis'); Script = 'build\stream_worker.js'; Mode = 'trades'; Consumer = 'trades-supervised'; Process = $null; Restarts = 0; StartedAt = $null; NextStart = $null; StableReset = $false },
+        @{ Name = 'orderbook'; Needs = @('redis'); Script = 'build\stream_worker.js'; Mode = 'orderbook'; Consumer = 'orderbook-supervised'; Process = $null; Restarts = 0; StartedAt = $null; NextStart = $null; StableReset = $false },
+        @{ Name = 'monitor'; Needs = @(); Script = 'build\monitor.js'; Mode = $null; Consumer = $null; Process = $null; Restarts = 0; StartedAt = $null; NextStart = $null; StableReset = $false }
     )
 
     foreach ($role in $roles) {
@@ -170,8 +206,17 @@ try {
     }
 
     Write-Host '[supervisor] ready'
+    if ([int]$env:FAILED_STARTS -ge 3) { Send-StartAlert '--started' }
 
     while ($true) {
+        # Written by stop.bat, which cannot reach a supervisor that the startup task runs in another session.
+        if (Test-Path -LiteralPath $stopRequest) {
+            Write-GuardianLog '[STOP] requested by stop.bat'
+            Write-Host '[supervisor] stop requested'
+            return
+        }
+        Update-GuardedServices $services
+        $downServices = @($services | Where-Object { $_.DownSince } | ForEach-Object { $_.Name })
         $now = [DateTime]::UtcNow
 
         foreach ($role in $roles) {
@@ -191,21 +236,33 @@ try {
                 if ($FromBatch -and $role.Name -eq 'producer' -and $exitCode -eq 0) {
                     return
                 }
-                $role.Restarts += 1
-                if ($role.Restarts -ge 10) {
-                    throw "Required role $($role.Name) exited too often; last exit code=$exitCode."
-                }
-                $role.NextStart = $now.AddSeconds(5)
-                Write-Warning "[supervisor] role exited: $($role.Name) code=$exitCode; restart=$($role.Restarts)/10"
+                # Roles may exit because a service died; that must not count as their own failure.
+                if (-not $downServices) { $role.Restarts += 1 }
+                $delay = Get-RoleRestartDelay $role.Restarts
+                $role.NextStart = $now.AddSeconds($delay)
+                Write-Warning "[supervisor] role exited: $($role.Name) code=$exitCode; failures=$($role.Restarts), next start in ${delay}s"
             }
 
-            if ($role.NextStart -and $now -ge $role.NextStart) {
-                Start-Role $role
+            $missingServices = @($role.Needs | Where-Object { $_ -in $downServices })
+            if ($role.NextStart -and $now -ge $role.NextStart -and -not $missingServices) {
+                try { Start-Role $role }
+                catch {
+                    $role.NextStart = $now.AddSeconds(60)
+                    Write-GuardianLog "[FAIL] role=$($role.Name) $($_.Exception.Message)"
+                    Write-Warning "[supervisor] could not start role $($role.Name): $($_.Exception.Message); next attempt in 60s"
+                }
             }
         }
 
         [System.Threading.Thread]::Sleep(500)
     }
+}
+catch {
+    # The startup task has no window that shows this.
+    Write-GuardianLog "[FAIL] supervisor: $($_.Exception.Message)"
+    # start.bat auto counts the attempts that failed before this one. A service that is still starting explains two.
+    if ($hasMutex -and [int]$env:FAILED_STARTS % 60 -eq 2) { Send-StartAlert '--start-failed' $_.Exception.Message }
+    throw
 }
 finally {
     foreach ($role in $roles) {
@@ -226,9 +283,11 @@ finally {
     }
 
     if ($hasMutex) {
+        # Tells stop.bat that every role has ended.
+        Remove-Item -LiteralPath $stopRequest -ErrorAction SilentlyContinue
         $mutex.ReleaseMutex()
     }
-    $mutex.Dispose()
+    if ($mutex) { $mutex.Dispose() }
     Write-GuardianLog '[STOP] supervisor stopped'
     Write-Host '[supervisor] stopped'
 }

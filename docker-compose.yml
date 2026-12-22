@@ -6,7 +6,8 @@ services:
       - '6380:6379'
     volumes:
       - redis_data:/data
-    command: redis-server --appendonly no --save ""
+    # Holds events that are not in QuestDB yet. Written events are trimmed, so the file stays small
+    command: redis-server --appendonly yes --save ""
     restart: unless-stopped
 
   questdb:

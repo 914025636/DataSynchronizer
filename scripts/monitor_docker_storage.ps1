@@ -3,7 +3,8 @@ param(
     [int]$WarningFreeGiB = 150,
     [int]$CriticalFreeGiB = 100,
     [int]$WarningGrowthGiBPerHour = 1,
-    [int]$CriticalGrowthGiBPerHour = 5
+    [int]$CriticalGrowthGiBPerHour = 5,
+    [int]$WarningRedisAofGiB = 2
 )
 
 $ErrorActionPreference = 'Stop'
@@ -57,7 +58,8 @@ try {
     $aofSize = 0
     [void][int64]::TryParse($aofSizeText, [ref]$aofSize)
     Write-Host "`nRedis: aof_enabled=$aofEnabled, aof_current_size=$(Format-Bytes ([double]$aofSize)), rdb_bgsave_in_progress=$rdbSave"
-    if ($aofEnabled -ne '0') { Add-Warning 'Redis AOF is enabled' $false }
+    if ($aofEnabled -ne '1') { Add-Warning 'Redis AOF is disabled; a restart loses events that are not in QuestDB yet' $false }
+    elseif ($aofSize / 1GB -gt $WarningRedisAofGiB) { Add-Warning "Redis AOF is larger than ${WarningRedisAofGiB} GiB; check whether the QuestDB writers keep up" $false }
 } catch {
     Add-Warning "Redis status failed: $($_.Exception.Message)" $false
 }

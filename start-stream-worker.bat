@@ -4,9 +4,7 @@ title DataSynchronizer (QuestDB Stream Worker)
 cd /d "%~dp0"
 setlocal EnableDelayedExpansion
 
-set MAX_RESTARTS=10
 set RESTART_DELAY=5
-set STABLE_WINDOW=60
 set LOG_DIR=logs
 set WORKER_MODE=%~1
 if "%WORKER_MODE%"=="" set WORKER_MODE=all
@@ -39,10 +37,7 @@ node ./build/stream_worker.js
 set EXIT_CODE=!errorlevel!
 if !EXIT_CODE! equ 0 goto :END
 set /a RESTART_COUNT+=1
-if !RESTART_COUNT! gtr %MAX_RESTARTS% (
-    echo [错误] Worker 连续异常退出次数超过 %MAX_RESTARTS%
-    goto :END
-)
+echo [警告] Worker 异常退出，退出码 !EXIT_CODE!，%RESTART_DELAY% 秒后重启
 timeout /t %RESTART_DELAY% /nobreak >nul
 goto :RUN_LOOP
 

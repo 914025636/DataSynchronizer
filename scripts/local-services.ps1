@@ -5,6 +5,7 @@ $script:LocalPrograms = Join-Path $script:LocalHome 'services'
 $script:LocalData = Join-Path $script:LocalHome 'data'
 $script:LocalLogs = Join-Path $script:LocalHome 'logs'
 $script:LocalRun = Join-Path $script:LocalHome 'run'
+$script:QuestDBDataRecord = Join-Path $script:LocalRun 'questdb-data.txt'
 $script:LocalSettings = @{}
 $envPath = Join-Path $script:ProjectDirectory '.env'
 if (Test-Path $envPath) {
@@ -29,6 +30,18 @@ function Get-LocalSetting {
     return $Default
 }
 
+function Get-LocalServicePorts {
+    $questdbPort = [int](Get-LocalSetting 'QUESTDB_HTTP_PORT' '9000')
+    if ((Get-LocalSetting 'QUESTDB_PROTOCOL' 'http') -in @('http', 'https')) {
+        $questdbPort = [int](Get-LocalSetting 'QUESTDB_PORT' $questdbPort)
+    }
+    return [ordered]@{
+        mysql = [int](Get-LocalSetting 'MYSQL_PORT' '3306')
+        redis = [int](Get-LocalSetting 'REDIS_PORT' '6380')
+        questdb = $questdbPort
+    }
+}
+
 function Set-LocalEnvironment {
     foreach ($name in $script:LocalSettings.Keys) {
         [Environment]::SetEnvironmentVariable($name, $script:LocalSettings[$name])
@@ -49,6 +62,35 @@ function Save-LocalProcessManifest {
     param([string]$Name, [int]$ProcessId, [string]$Executable, [int]$Port)
     New-Item -ItemType Directory -Force -Path $script:LocalRun | Out-Null
     [IO.File]::WriteAllText((Join-Path $script:LocalRun "$Name.json"), (@{ pid = $ProcessId; executable = $Executable; startedAt = [DateTime]::UtcNow.ToString('o'); port = $Port } | ConvertTo-Json))
+}
+
+# Records which data directory the QuestDB on this port serves, however it was started
+function Save-QuestDBDataDirectory {
+    param([int]$Port)
+
+    $directory = $null
+    try {
+        # The only setting whose default value contains the whole path
+        $work = (Invoke-RestMethod -TimeoutSec 5 -Uri "http://127.0.0.1:$Port/exec?query=show%20parameters").dataset |
+            Where-Object { $_[0] -eq 'cairo.sql.copy.work.root' -and $_[3] -eq 'default' }
+        if ($work) { $directory = Split-Path $work[2] }
+    }
+    catch { }
+    if ($directory -and (Test-Path (Join-Path $directory 'db\.data_id'))) {
+        [IO.File]::WriteAllText($script:QuestDBDataRecord, $directory)
+    } else {
+        Write-Warning '[QuestDB] the data directory of this instance is unknown, so a start after a reboot could open another one. Set QUESTDB_DATA_DIR in .env to choose it'
+    }
+}
+
+# Returns the data directory served last. Opening another one would split the history without any error
+function Get-LastQuestDBDataDirectory {
+    if (-not (Test-Path $script:QuestDBDataRecord)) { return }
+    $directory = [IO.File]::ReadAllText($script:QuestDBDataRecord).Trim()
+    if (-not (Test-Path (Join-Path $directory 'db\.data_id'))) {
+        throw "The QuestDB data directory used so far is missing: $directory. If it was moved, set QUESTDB_DATA_DIR in .env to its new place."
+    }
+    return $directory
 }
 
 function Start-LocalManagedProcess {

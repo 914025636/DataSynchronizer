@@ -28,12 +28,12 @@ $php = Join-Path $programs 'php\php.exe'
 Write-Host "[DEBUG local-services] php=$php"
 $phpMyAdmin = Join-Path $programs 'phpmyadmin'
 Write-Host "[DEBUG local-services] phpMyAdmin=$phpMyAdmin"
-$redisPort = [int](Get-LocalSetting 'REDIS_PORT' '6380')
+$ports = Get-LocalServicePorts
+$redisPort = $ports.redis
 Write-Host "[DEBUG local-services] redisPort=$redisPort"
-$httpPort = [int](Get-LocalSetting 'QUESTDB_HTTP_PORT' '9000')
+$httpPort = $ports.questdb
 $tcpPort = 9009
 if ((Get-LocalSetting 'QUESTDB_PROTOCOL' 'http') -in @('http', 'https')) {
-    $httpPort = [int](Get-LocalSetting 'QUESTDB_PORT' $httpPort)
     $ilpPort = $httpPort
 } else {
     $tcpPort = [int](Get-LocalSetting 'QUESTDB_PORT' $tcpPort)
@@ -69,7 +69,7 @@ Write-Host "[DEBUG local-services] getting QuestDB process"
 $questProcess = Get-CimInstance Win32_Process -Filter "name = 'questdb.exe'" -ErrorAction SilentlyContinue |
     Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($questdb, [StringComparison]::OrdinalIgnoreCase) }
 Write-Host "[DEBUG local-services] questProcess=$($questProcess -ne $null)"
-if ($questProcess -and $questProcess.CommandLine -match '(?i)(?:\s-d\s|--dir[= ]|--root[= ])([^\s]+)') {
+if ($questProcess -and $questProcess.CommandLine -match '(?i)(?:\s-d\s+|--dir[= ]|--root[= ])("[^"]+"|\S+)') {
     $activeData = $Matches[1].Trim('"')
 } else {
     $activeData = ''
@@ -99,6 +99,8 @@ if ($reuseHealthyQuest) {
     $questData = $env:QUESTDB_DATA_DIR
 } elseif ($activeData) {
     $questData = $activeData
+} elseif ($lastData = Get-LastQuestDBDataDirectory) {
+    $questData = $lastData
 } elseif (Test-Path (Join-Path $questdb 'bin\qdbroot\db')) {
     $questData = Join-Path $questdb 'bin\qdbroot'
 } elseif (Test-Path (Join-Path 'D:\Program Files\questdb-9.4.3-rt-windows-x86-64\bin\qdbroot\db' '.data_id')) {
@@ -147,7 +149,7 @@ if (-not $reuseHealthyQuest) {
     }
 }
 
-$mysqlPort = [int](Get-LocalSetting 'MYSQL_PORT' '3306')
+$mysqlPort = $ports.mysql
 $mysqlUser = Get-LocalSetting 'MYSQL_USER' 'root'
 $mysqlPassword = Get-LocalSetting 'MYSQL_PASS' ''
 $appDb = Get-LocalSetting 'MYSQL_DB' 'stockml'
@@ -212,7 +214,7 @@ if (-not (Test-LocalPort $mysqlPort)) {
         Write-Host "[MySQL] initializing a fresh, empty data directory: $mysqlData"
         $initializeStdout = Join-Path $script:LocalLogs 'mysql-initialize.stdout.log'
         $initializeStderr = Join-Path $script:LocalLogs 'mysql-initialize.stderr.log'
-        $initProcess = Start-Process -FilePath $mysqlExe -ArgumentList @("--defaults-file=$mysqlConfig", '--initialize-insecure', '--console') -WorkingDirectory $mysql -WindowStyle Hidden -PassThru -Wait -RedirectStandardOutput $initializeStdout -RedirectStandardError $initializeStderr
+        $initProcess = Start-Process -FilePath $mysqlExe -ArgumentList @("--defaults-file=`"$mysqlConfig`"", '--initialize-insecure', '--console') -WorkingDirectory $mysql -WindowStyle Hidden -PassThru -Wait -RedirectStandardOutput $initializeStdout -RedirectStandardError $initializeStderr
         if ($initProcess.ExitCode -ne 0 -or -not (Test-Path (Join-Path $mysqlData 'mysql.ibd'))) {
             $initializeOutput = ((Get-Content $initializeStdout -Raw -ErrorAction SilentlyContinue) + "`n" + (Get-Content $initializeStderr -Raw -ErrorAction SilentlyContinue)).Trim()
             throw "MySQL database initialization failed (exit $($initProcess.ExitCode)); see $initializeStdout and $initializeStderr. $($initializeOutput -replace '(?i)(password|secret)([^\r\n]{0,120})', '$1 [redacted]')"
@@ -226,7 +228,9 @@ if ($initializeMySql) {
     $appDbSql = $appDb.Replace('`','``')
     $exchangeDbSql = $exchangeDb.Replace('`','``')
     $mysqlSql = @"
+CREATE USER IF NOT EXISTS '$mysqlUserSql'@'localhost' IDENTIFIED BY '$mysqlPasswordSql';
 ALTER USER '$mysqlUserSql'@'localhost' IDENTIFIED BY '$mysqlPasswordSql';
+ALTER USER 'root'@'localhost' IDENTIFIED BY '$mysqlPasswordSql';
 CREATE USER IF NOT EXISTS '$mysqlUserSql'@'127.0.0.1' IDENTIFIED BY '$mysqlPasswordSql';
 ALTER USER '$mysqlUserSql'@'127.0.0.1' IDENTIFIED BY '$mysqlPasswordSql';
 GRANT ALL PRIVILEGES ON *.* TO '$mysqlUserSql'@'127.0.0.1' WITH GRANT OPTION;
@@ -235,13 +239,14 @@ CREATE DATABASE IF NOT EXISTS ``$exchangeDbSql`` CHARACTER SET utf8mb4;
 "@
     $setupProcess = [Diagnostics.Process]::new()
     $setupProcess.StartInfo.FileName = $mysqlClient
-    $setupProcess.StartInfo.Arguments = "--protocol=TCP --host=127.0.0.1 --port=$mysqlPort --user=$mysqlUser --batch"
+    # --initialize-insecure created root without a password; the statements above set one
+    $setupProcess.StartInfo.Arguments = "--protocol=TCP --host=127.0.0.1 --port=$mysqlPort --user=root --batch"
     $setupProcess.StartInfo.UseShellExecute = $false
     $setupProcess.StartInfo.CreateNoWindow = $true
     $setupProcess.StartInfo.RedirectStandardInput = $true
     $setupProcess.StartInfo.RedirectStandardOutput = $true
     $setupProcess.StartInfo.RedirectStandardError = $true
-    $setupProcess.StartInfo.EnvironmentVariables['MYSQL_PWD'] = $mysqlPassword
+    $setupProcess.StartInfo.EnvironmentVariables.Remove('MYSQL_PWD')
     if (-not $setupProcess.Start()) { throw 'Could not start the local MySQL initialization client.' }
     $setupProcess.StandardInput.WriteLine($mysqlSql)
     $setupProcess.StandardInput.Close()
@@ -280,16 +285,18 @@ $redisConfigLines = @(
     "port $redisPort",
     'protected-mode yes',
     'daemonize no',
+    # The streams hold events that are not in QuestDB yet; rejected events exist nowhere else
     'save ""',
-    'appendonly no',
-    "dir $redisDataCygwin"
+    'appendonly yes',
+    'appendfsync everysec',
+    "dir `"$redisDataCygwin`""
 )
 if ($redisPassword) { $redisConfigLines += ('requirepass "{0}"' -f $redisPassword.Replace('"', '\"')) }
 [IO.File]::WriteAllLines($redisConfig, $redisConfigLines)
 
 if (-not (Test-LocalPort $redisPort)) {
     if (-not (Test-Path $redisExe)) { throw "Redis server executable missing: $redisExe" }
-    $redisProcess = Start-Process -FilePath $redisExe -ArgumentList @($redisConfigCygwin) -WorkingDirectory $redis -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $script:LocalLogs 'redis.stdout.log') -RedirectStandardError (Join-Path $script:LocalLogs 'redis.stderr.log')
+    $redisProcess = Start-Process -FilePath $redisExe -ArgumentList @("`"$redisConfigCygwin`"") -WorkingDirectory $redis -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $script:LocalLogs 'redis.stdout.log') -RedirectStandardError (Join-Path $script:LocalLogs 'redis.stderr.log')
     Save-LocalProcessManifest 'redis' $redisProcess.Id $redisExe $redisPort
     if (-not (Wait-LocalPort -Port $redisPort -TimeoutSeconds $ServiceTimeoutSeconds)) {
         throw "Redis failed to listen on 127.0.0.1:$redisPort. See $script:LocalLogs\redis.stderr.log"
@@ -300,11 +307,21 @@ if (-not (Test-LocalPort $redisPort)) {
     Write-Host "[Redis] already listening on 127.0.0.1:$redisPort"
 }
 $redisCli = Join-Path $redis 'redis-cli.exe'
-$redisPingArgs = @('-h', '127.0.0.1', '-p', "$redisPort")
-if ($redisPassword) { $redisPingArgs += @('-a', $redisPassword) }
-$redisPing = & $redisCli @redisPingArgs PING 2>&1
+$redisCliArgs = @('-h', '127.0.0.1', '-p', "$redisPort")
+if ($redisPassword) { $redisCliArgs += @('-a', $redisPassword, '--no-auth-warning') }
+$redisPing = & $redisCli @redisCliArgs PING 2>&1
 if ($LASTEXITCODE -ne 0 -or ($redisPing -join '') -ne 'PONG') { throw "Redis health check failed: $redisPing" }
 Write-Host "[Redis] PING passed on 127.0.0.1:$redisPort (PID $redisPid)"
+if ((& $redisCli @redisCliArgs CONFIG GET appendonly 2>&1) -contains 'no') {
+    if (Test-Path (Join-Path $script:LocalRun 'redis.json')) {
+        # Started by an earlier version of this script. Switching it over keeps what it holds in memory
+        $redisSwitch = & $redisCli @redisCliArgs CONFIG SET appendonly yes 2>&1
+        if (($redisSwitch -join '') -eq 'OK') { Write-Host '[Redis] persistence enabled on the running instance' }
+        else { Write-Warning "[Redis] persistence could not be enabled on the running instance: $redisSwitch" }
+    } else {
+        Write-Warning '[Redis] this instance keeps no data on disk, so a restart loses events that are not in QuestDB yet. Enable it with: CONFIG SET appendonly yes, and appendonly yes in its configuration file'
+    }
+}
 
 if ($reuseHealthyQuest) {
     Write-Host "[QuestDB] reusing healthy existing instance on 127.0.0.1:$httpPort; data directory left untouched"
@@ -336,6 +353,7 @@ try {
 } catch {
     throw "QuestDB HTTP SQL health check failed. See $script:LocalLogs\questdb.stderr.log. $($_.Exception.Message)"
 }
+Save-QuestDBDataDirectory $httpPort
 Write-Host "[services] all native services are ready."
 Write-Host "  Redis    127.0.0.1:$redisPort"
 Write-Host "  MySQL    127.0.0.1:$mysqlPort  (databases: $appDb, $exchangeDb)"
