@@ -3,7 +3,7 @@ require('dotenv').config();
 require('./emitter'); // Eventemitter class
 require('./redis');
 
-import { logger } from './logger';
+import { exitOnUnexpectedError, logger } from './logger';
 
 import LivefeedAPI from './livefeed/livefeed';
 import { MarketDataAPI } from './marketdata';
@@ -35,6 +35,8 @@ const livefeedTradepairs = parsedWatchPairs.map((value) => `${value.exchange}:${
 const exchanges = Array.from(new Set(configuredExchanges.concat(watchPairExchanges).filter((elem) => elem.length > 0)));
 // Load Dotenv variables
 
+exitOnUnexpectedError();
+
 let shuttingDown = false;
 
 const shutdown = async (signal: string): Promise<void> => {
@@ -55,6 +57,11 @@ process.once('SIGTERM', () => shutdown('SIGTERM'));
 async function main(): Promise<void> {
   logger.info('StockML Synchronizer started');
 
+  // Goes first, because the modules below wait for slow or unreachable websites and recording needs none of them
+  // Websocket support check exchanges/ws_exchanges for support!
+  if (Livefeed && parseInt(Livefeed) === 1) {
+    await LivefeedAPI.start(exchanges, livefeedTradepairs);
+  }
   // Available Symbols and Precision informations from exchanges
   if (MarketData && parseInt(MarketData) === 1) {
     await MarketDataAPI.start(exchanges);
@@ -65,16 +72,17 @@ async function main(): Promise<void> {
   }
   // Twitter/Reddit API
   if (Sentiment && parseInt(Sentiment) === 1) {
-    const { default: SentimentAPI } = await import('./sentiment/sentiment');
-    await SentimentAPI.start();
+    try {
+      const { default: SentimentAPI } = await import('./sentiment/sentiment');
+      await SentimentAPI.start();
+    } catch (error) {
+      // Missing credentials are no reason to stop recording
+      logger.error('Sentiment API could not be started', error);
+    }
   }
-  // Warden initializes the configured exact tradepairs before Livefeed subscribes
+  // Warden stores the configured exact tradepairs
   if (Warden && parseInt(Warden) === 1) {
     await WardenClass.start(wardenWatchPairs);
-  }
-  // Websocket support check exchanges/ws_exchanges for support!
-  if (Livefeed && parseInt(Livefeed) === 1) {
-    await LivefeedAPI.start(exchanges, livefeedTradepairs);
   }
 
   logger.info('Startup finished');

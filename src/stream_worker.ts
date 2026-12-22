@@ -1,5 +1,5 @@
 import 'dotenv/config';
-import { logger } from './logger';
+import { exitOnUnexpectedError, logger } from './logger';
 import { QuestDBWriter } from './questdb';
 import { MarketStreamWorker } from './workers/market_stream_worker';
 import { MARKET_STREAMS } from './redis/market_streams';
@@ -13,6 +13,8 @@ const streams =
     : [MARKET_STREAMS.trades, MARKET_STREAMS.orderbook];
 const worker = new MarketStreamWorker({ streams });
 let shuttingDown = false;
+
+exitOnUnexpectedError();
 
 async function shutdown(signal: string): Promise<void> {
   if (shuttingDown) return;

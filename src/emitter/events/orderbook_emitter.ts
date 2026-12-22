@@ -13,26 +13,28 @@ import { MarketStreamProducer } from '../../redis/market_stream_client';
 import { MARKET_STREAMS } from '../../redis/market_streams';
 
 const marketStreamProducer = new MarketStreamProducer(undefined, 'orderbook');
-let lastStreamErrorAt = 0;
-let suppressedStreamErrors = 0;
+// The feed counts as interrupted once its book is older than this
+const staleBookAgeMs = 10000;
+const loggedErrors: Map<string, { at: number; suppressed: number }> = new Map();
 
-function logStreamError(error: unknown): void {
+// While Redis is down, every price change fails
+function logRepeatedError(message: string, error: unknown): void {
   const now = Date.now();
-  if (now - lastStreamErrorAt < 30000) {
-    suppressedStreamErrors += 1;
+  const last = loggedErrors.get(message);
+  if (last && now - last.at < 30000) {
+    last.suppressed += 1;
     return;
   }
-  const suffix = suppressedStreamErrors > 0 ? ` (suppressed ${suppressedStreamErrors} similar errors)` : '';
-  logger.error(`Redis orderbook stream write error${suffix}`, error);
-  lastStreamErrorAt = now;
-  suppressedStreamErrors = 0;
+  const suffix = last && last.suppressed > 0 ? ` (suppressed ${last.suppressed} similar errors)` : '';
+  logger.error(`${message}${suffix}`, error);
+  loggedErrors.set(message, { at: now, suppressed: 0 });
 }
 
 const memoryLimit =
   process.env.ORDERBOOK_SIZE_LIMIT === undefined ? 1024 : parseInt(process.env.ORDERBOOK_SIZE_LIMIT, 10);
 // Only delta-only feeds need incremental rebuilding; full-book updates replace state directly.
 const deltaOrderbookStores: Map<string, OrderBookStore> = new Map();
-const latestOrderbooks: Map<string, Map<string, OrderbookData>> = new Map();
+const latestOrderbooks: Map<string, Map<string, { orderbook: OrderbookData; updatedAt: number }>> = new Map();
 const lastBestPrices: Map<string, string> = new Map();
 
 interface OrderBookDepth {
@@ -101,7 +103,7 @@ class OrderbookEmitter {
             exchangeOrderbooks = new Map();
             latestOrderbooks.set(exchange, exchangeOrderbooks);
           }
-          exchangeOrderbooks.set(symbol, orderbook);
+          exchangeOrderbooks.set(symbol, { orderbook, updatedAt: Date.now() });
 
           const ask = orderbook.asks[0]?.[0];
           const bid = orderbook.bids[0]?.[0];
@@ -112,7 +114,7 @@ class OrderbookEmitter {
             await RedisPub.publish('OrderBookUpdate', JSON.stringify({ exchange, symbol, ask, bid }));
           }
         } catch (e) {
-          logger.error('Orderbook update error', e);
+          logRepeatedError('Orderbook update error', e);
         }
       },
     );
@@ -139,7 +141,7 @@ class OrderbookEmitter {
           })
           .then(() => acknowledge?.())
           .catch((error) => {
-            logStreamError(error);
+            logRepeatedError('Redis orderbook stream write error', error);
             acknowledge?.(error);
           });
       },
@@ -149,7 +151,10 @@ class OrderbookEmitter {
       EMITTER_EVENTS.OrderBookSnapshot,
       async (snapshotTime: number): Promise<void> => {
         for (const [exchange, exchangeOrderbooks] of latestOrderbooks) {
-          for (const [symbol, orderbook] of exchangeOrderbooks) {
+          for (const [symbol, { orderbook, updatedAt }] of exchangeOrderbooks) {
+            // The last book of an interrupted feed must not be recorded as the current one
+            if (Date.now() - updatedAt > staleBookAgeMs) continue;
+
             try {
               // Get CCXT standard symbol
               const ccxtSymbol = await TradepairQueries.idToSymbol(exchange, symbol);
@@ -163,8 +168,10 @@ class OrderbookEmitter {
 
                 await DBQueries.orderbookReplace(tableName, { time: snapshotTime, orderbook });
 
-                // Store snapshot in redis for 600 sec
-                Redis.set(tableName, JSON.stringify(orderbook), 'EX', 600);
+                // Store snapshot in redis for 600 sec. Not awaited: while Redis is down, this takes up to a minute
+                Redis.set(tableName, JSON.stringify(orderbook), 'EX', 600).catch((e) =>
+                  logRepeatedError('Orderbook cache error', e),
+                );
               }
             } catch (e) {
               logger.error('Orderbook snapshot error', e);

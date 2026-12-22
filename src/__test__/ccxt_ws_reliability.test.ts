@@ -1,35 +1,55 @@
+type MockClient = {
+  config: { options: { fetchMarkets: { types: string[] } } };
+  urls: { api: { public: string; ws: { spot: string } } };
+  close: jest.Mock;
+};
+const mockClients: MockClient[] = [];
+const mockLoadMarkets = jest.fn();
 const mockWatchTrades = jest.fn();
 const mockWatchOrderBook = jest.fn();
-const mockRecover = jest.fn().mockResolvedValue(undefined);
 const mockCheckpointSave = jest.fn();
-const mockGapRecord = jest.fn().mockResolvedValue(undefined);
-jest.mock('ccxt', () => ({ pro: { binance: jest.fn(() => ({
-  has: { watchTrades: true, watchOrderBook: true },
-  loadMarkets: jest.fn().mockResolvedValue(undefined),
-  watchTrades: mockWatchTrades,
-  watchOrderBook: mockWatchOrderBook,
-  close: jest.fn().mockResolvedValue(undefined),
-})) } }));
+const mockBackfillAdd = jest.fn();
+const mockBackfillRun = jest.fn();
+jest.mock('ccxt', () => ({ pro: { binance: jest.fn((config) => {
+  const client = {
+    has: { watchTrades: true, watchOrderBook: true },
+    config,
+    urls: { api: { public: 'https://api.binance.com/api/v3', ws: { spot: 'wss://stream.binance.com:9443/ws' } } },
+    loadMarkets: () => mockLoadMarkets(client),
+    watchTrades: (symbol: string) => mockWatchTrades(symbol, client),
+    watchOrderBook: (symbol: string, limit: number) => mockWatchOrderBook(symbol, limit, client),
+    close: jest.fn().mockResolvedValue(undefined),
+  };
+  mockClients.push(client);
+  return client;
+}) } }));
 jest.mock('../exchange/trade_recovery', () => ({
-  recoverBinanceTrades: mockRecover,
   TradeCheckpoint: jest.fn(() => ({ load: () => undefined, save: mockCheckpointSave })),
-  TradeGapLog: jest.fn(() => ({ record: mockGapRecord })),
+}));
+jest.mock('../exchange/trade_backfill', () => ({
+  TradeBackfill: jest.fn(() => ({ add: mockBackfillAdd, run: mockBackfillRun })),
 }));
 jest.mock('../logger', () => ({ logger: { info: jest.fn(), warn: jest.fn(), error: jest.fn() } }));
 import { openSocket } from '../exchange/ws_exchanges/ccxt_ws';
 import { Emitter } from '../emitter/emitter';
 import { EMITTER_EVENTS } from '../constants';
 
-const settle = async () => { for (let index = 0; index < 30; index += 1) await Promise.resolve(); };
+const settle = async () => { for (let index = 0; index < 60; index += 1) await Promise.resolve(); };
+const advance = async (ms: number) => { jest.advanceTimersByTime(ms); await settle(); };
+const pending = () => new Promise(() => undefined);
+const levels = (count: number, best: number, step: number) =>
+  Array.from({ length: count }, (_, index) => [best + index * step, 1]);
 
 describe('active CCXT websocket reliability', () => {
   beforeEach(() => {
     jest.useFakeTimers();
-    mockWatchTrades.mockReset().mockImplementation(() => new Promise(() => undefined));
-    mockWatchOrderBook.mockReset().mockImplementation(() => new Promise(() => undefined));
-    mockCheckpointSave.mockClear();
-    mockGapRecord.mockClear();
-    mockRecover.mockClear();
+    mockClients.length = 0;
+    mockLoadMarkets.mockReset().mockResolvedValue(undefined);
+    mockWatchTrades.mockReset().mockImplementation(pending);
+    mockWatchOrderBook.mockReset().mockImplementation(pending);
+    mockBackfillAdd.mockReset().mockResolvedValue(undefined);
+    mockBackfillRun.mockReset().mockResolvedValue(undefined);
+    mockCheckpointSave.mockReset().mockResolvedValue(undefined);
     Emitter.removeAllListeners();
   });
   afterEach(() => { Emitter.removeAllListeners(); jest.clearAllTimers(); jest.useRealTimers(); });
@@ -41,10 +61,8 @@ describe('active CCXT websocket reliability', () => {
     const close = openSocket('binance', ['BTC/USDT']);
     try {
       await settle();
-      jest.advanceTimersByTime(1000);
-      await settle();
-      jest.advanceTimersByTime(1000);
-      await settle();
+      await advance(1000);
+      await advance(1000);
       expect(persist).toHaveBeenCalledTimes(2);
       expect(persist.mock.calls[0][1].updateType).toBe('snapshot');
       expect(persist.mock.calls[1][1].updateType).toBe('snapshot');
@@ -67,19 +85,16 @@ describe('active CCXT websocket reliability', () => {
       expect(updates).toHaveBeenCalledTimes(2);
       expect(updates.mock.calls[1][1]).toMatchObject({ asks: [[101, 2], [102, 1]], bids: [[99, 1]], updateType: 'snapshot' });
 
-      jest.advanceTimersByTime(1000);
-      await settle();
+      await advance(1000);
       expect(persist).toHaveBeenCalledTimes(1);
       expect(persist.mock.calls[0][1]).toMatchObject({ updateType: 'snapshot', sourceUpdateCount: 2 });
 
-      jest.advanceTimersByTime(1000);
-      await settle();
+      await advance(1000);
       expect(persist).toHaveBeenCalledTimes(1);
 
       release({ asks: [[101, 3]], bids: [[99, 1]], nonce: 3 });
       await settle();
-      jest.advanceTimersByTime(1000);
-      await settle();
+      await advance(1000);
       expect(persist).toHaveBeenCalledTimes(2);
       expect(persist.mock.calls[1][1]).toMatchObject({
         updateType: 'delta',
@@ -90,19 +105,171 @@ describe('active CCXT websocket reliability', () => {
     } finally { close(); }
   });
 
-  it('persists recovered trades before the next live trade and checkpoints each accepted batch once', async () => {
-    const first = { id: '1', timestamp: 1, symbol: 'BTC/USDT', side: 'buy', price: 100, amount: 1 };
-    const missed = { ...first, id: '2', timestamp: 2 };
-    const next = { ...first, id: '3', timestamp: 3 };
-    mockWatchTrades.mockResolvedValueOnce([first]).mockResolvedValueOnce([next]);
-    mockRecover.mockImplementationOnce(async (_client, _symbol, _previous, _next, sink) => sink.trades([missed]));
-    const ids: string[] = [];
-    Emitter.on('Trades', (_exchange, trade, acknowledge) => { ids.push(trade.tradeId); acknowledge(); });
+  it('stamps books with the exchange time of their last update and never repeats a stamp', async () => {
+    const releases: ((book: unknown) => void)[] = [];
+    mockWatchOrderBook.mockImplementation(() => new Promise((resolve) => { releases.push(resolve); }));
+    const persist = jest.fn((_exchange, _depth, acknowledge) => acknowledge());
+    Emitter.on(EMITTER_EVENTS.OrderBookPersist, persist);
     const close = openSocket('binance', ['BTC/USDT']);
     try {
       await settle();
-      expect(ids).toEqual(['1', '2', '3']);
-      expect(mockCheckpointSave.mock.calls.map(([saved]) => saved.id)).toEqual(['1', '2', '3']);
+      for (const [quantity, timestamp] of [[1, 5432], [2, 5432], [3, 7350]]) {
+        releases[releases.length - 1]({ asks: [[101, quantity]], bids: [[99, 1]], timestamp });
+        await settle();
+        await advance(1000);
+      }
+      expect(persist.mock.calls.map(([, depth]) => depth.timestamp)).toEqual([5432, 5433, 7350]);
+    } finally { close(); }
+  });
+
+  it('does not record a silent book again when a full snapshot is due', async () => {
+    mockWatchOrderBook.mockResolvedValueOnce({ asks: [[101, 1]], bids: [[99, 1]], nonce: 1 });
+    const persist = jest.fn((_exchange, _depth, acknowledge) => acknowledge());
+    Emitter.on(EMITTER_EVENTS.OrderBookPersist, persist);
+    const close = openSocket('binance', ['BTC/USDT']);
+    try {
+      await settle();
+      for (let second = 0; second < 130; second += 1) await advance(1000);
+      expect(persist).toHaveBeenCalledTimes(1);
+    } finally { close(); }
+  });
+
+  it('subscribes to more levels than it stores', async () => {
+    mockWatchOrderBook.mockResolvedValueOnce({ asks: levels(60, 101, 1), bids: levels(60, 99, -1), nonce: 1 });
+    const persist = jest.fn((_exchange, _depth, acknowledge) => acknowledge());
+    Emitter.on(EMITTER_EVENTS.OrderBookPersist, persist);
+    const close = openSocket('binance', ['BTC/USDT', 'BTC/USDT:USDT']);
+    try {
+      await settle();
+      expect(mockWatchOrderBook).toHaveBeenCalledWith('BTC/USDT', 5000, expect.anything());
+      expect(mockWatchOrderBook).toHaveBeenCalledWith('BTC/USDT:USDT', 1000, expect.anything());
+      await advance(1000);
+      expect(persist.mock.calls[0][1].asks).toHaveLength(50);
+      expect(persist.mock.calls[0][1].bids).toHaveLength(50);
+    } finally { close(); }
+  });
+
+  it('downloads the book again before the stored levels leave the known range', async () => {
+    // CCXT updates one book object in place
+    const book = { asks: levels(1000, 101, 1), bids: levels(1000, 5000, -1), nonce: 1 };
+    let release: (update: unknown) => void = () => undefined;
+    mockWatchOrderBook
+      .mockResolvedValueOnce(book)
+      .mockImplementationOnce(() => new Promise((resolve) => { release = resolve; }));
+    const close = openSocket('binance', ['BTC/USDT:USDT']);
+    try {
+      await settle();
+      const connections = mockClients.length;
+      book.asks = levels(1000, 990, 1);
+      release(book);
+      await settle();
+      expect(mockClients).toHaveLength(connections + 1);
+      const sources = mockWatchOrderBook.mock.calls.map(([, , client]) => client);
+      expect(sources.filter((client) => client === mockClients[connections])).toHaveLength(1);
+    } finally { close(); }
+  });
+
+  it('reconnects only the stream that went silent', async () => {
+    const close = openSocket('binance', ['BTC/USDT']);
+    try {
+      await settle();
+      const [, trades, orderbook] = mockClients;
+      expect(mockWatchTrades.mock.calls[0][1]).toBe(trades);
+      expect(mockWatchOrderBook.mock.calls[0][2]).toBe(orderbook);
+
+      await advance(30000);
+      expect(orderbook.close).toHaveBeenCalledTimes(1);
+      expect(trades.close).not.toHaveBeenCalled();
+      await advance(2000);
+      expect(mockClients).toHaveLength(4);
+      expect(mockWatchOrderBook.mock.calls[1][2]).toBe(mockClients[3]);
+    } finally { close(); }
+  });
+
+  it('switches spot streams to the public hosts when the main ones keep failing', async () => {
+    mockWatchTrades.mockImplementation(async (_symbol, client: MockClient) => {
+      if (client.urls.api.ws.spot.includes('stream.binance.com')) throw new Error('connect ETIMEDOUT');
+      return pending();
+    });
+    const close = openSocket('binance', ['BTC/USDT']);
+    try {
+      await settle();
+      for (let second = 0; second < 12; second += 1) await advance(1000);
+      const urls = mockWatchTrades.mock.calls.map(([, client]) => client.urls.api.ws.spot);
+      expect(urls).toEqual([
+        'wss://stream.binance.com:9443/ws',
+        'wss://stream.binance.com:9443/ws',
+        'wss://stream.binance.com:9443/ws',
+        'wss://data-stream.binance.vision/ws',
+      ]);
+      expect(mockWatchTrades.mock.calls[3][1].urls.api.public).toBe('https://data-api.binance.vision/api/v3');
+    } finally { close(); }
+  });
+
+  it('starts through the public hosts as soon as the main ones fail', async () => {
+    mockLoadMarkets.mockImplementation(async (client: MockClient) => {
+      if (client.urls.api.public.includes('api.binance.com')) throw new Error('request timed out');
+    });
+    const close = openSocket('binance', ['BTC/USDT']);
+    try {
+      await settle();
+      expect(mockWatchTrades).not.toHaveBeenCalled();
+      await advance(2000);
+      expect(mockWatchTrades.mock.calls.map(([, client]) => client.urls.api.ws.spot)).toEqual([
+        'wss://data-stream.binance.vision/ws',
+      ]);
+    } finally { close(); }
+  });
+
+  it('starts spot streams while the contract hosts are unreachable', async () => {
+    mockLoadMarkets.mockImplementation(async (client: MockClient) => {
+      if (client.config.options.fetchMarkets.types.includes('linear')) throw new Error('fapi unreachable');
+    });
+    const close = openSocket('binance', ['BTC/USDT:USDT', 'BTC/USDT']);
+    try {
+      await settle();
+      expect(mockWatchTrades.mock.calls.map(([symbol]) => symbol)).toEqual(['BTC/USDT']);
+      mockLoadMarkets.mockResolvedValue(undefined);
+      await advance(2000);
+      expect(mockWatchTrades.mock.calls.map(([symbol]) => symbol)).toEqual(['BTC/USDT', 'BTC/USDT:USDT']);
+    } finally { close(); }
+  });
+
+  it('queues missing trades before the checkpoint passes them and keeps streaming', async () => {
+    const first = { id: '1', timestamp: 1, symbol: 'BTC/USDT', side: 'buy', price: 100, amount: 1 };
+    const next = { ...first, id: '5', timestamp: 5 };
+    mockWatchTrades.mockResolvedValueOnce([first]).mockResolvedValueOnce([next]);
+    const events: string[] = [];
+    mockBackfillAdd.mockImplementation(async (symbol, gap) => { events.push(`queue ${symbol} ${JSON.stringify(gap)}`); });
+    mockCheckpointSave.mockImplementation(async (trade) => { events.push(`checkpoint ${trade.id}`); });
+    Emitter.on('Trades', (_exchange, trade, acknowledge) => { events.push(`trade ${trade.tradeId}`); acknowledge(); });
+    const close = openSocket('binance', ['BTC/USDT']);
+    try {
+      await settle();
+      expect(events).toEqual([
+        'trade 1',
+        'checkpoint 1',
+        'queue BTC/USDT {"fromId":2,"toId":4,"fromTimestamp":1,"toTimestamp":5}',
+        'trade 5',
+        'checkpoint 5',
+      ]);
+      expect(mockBackfillRun).toHaveBeenCalledTimes(1);
+    } finally { close(); }
+  });
+
+  it('keeps the checkpoint and the connection when a gap cannot be queued', async () => {
+    const first = { id: '1', timestamp: 1, symbol: 'BTC/USDT', side: 'buy', price: 100, amount: 1 };
+    mockWatchTrades.mockResolvedValueOnce([first]).mockResolvedValueOnce([{ ...first, id: '5', timestamp: 5 }]);
+    mockBackfillAdd.mockRejectedValueOnce(new Error('disk full'));
+    Emitter.on('Trades', (_exchange, _trade, acknowledge) => acknowledge());
+    const close = openSocket('binance', ['BTC/USDT']);
+    try {
+      await settle();
+      expect(mockCheckpointSave.mock.calls.map(([saved]) => saved.id)).toEqual(['1']);
+      await advance(2000);
+      expect(mockBackfillAdd).toHaveBeenCalledTimes(2);
+      expect(mockCheckpointSave.mock.calls.map(([saved]) => saved.id)).toEqual(['1', '5']);
+      mockClients.forEach((client) => expect(client.close).not.toHaveBeenCalled());
     } finally { close(); }
   });
 
@@ -125,6 +292,7 @@ describe('active CCXT websocket reliability', () => {
       expect(mockCheckpointSave.mock.calls[0][0].id).toBe('2');
     } finally { close(); }
   });
+
   it('skips placeholder fills but still advances the checkpoint past them', async () => {
     const first = { id: '1', timestamp: 1, symbol: 'BTC/USDT:USDT', side: 'buy', price: 100, amount: 1 };
     const placeholder = { ...first, id: '2', timestamp: 2, price: 0, amount: 0 };
@@ -136,25 +304,8 @@ describe('active CCXT websocket reliability', () => {
     try {
       await settle();
       expect(ids).toEqual(['1', '3']);
-      expect(mockRecover).not.toHaveBeenCalled();
+      expect(mockBackfillAdd).not.toHaveBeenCalled();
       expect(mockCheckpointSave.mock.calls.map(([saved]) => saved.id)).toEqual(['3']);
-    } finally { close(); }
-  });
-
-  it('records unrecoverable gaps and keeps streaming live trades', async () => {
-    const first = { id: '1', timestamp: 1, symbol: 'BTC/USDT:USDT', side: 'buy', price: 100, amount: 1 };
-    const next = { ...first, id: '5', timestamp: 5 };
-    const gap = { fromId: 2, toId: 4, fromTimestamp: 1, toTimestamp: 5, reason: 'requires apiKey' };
-    mockWatchTrades.mockResolvedValueOnce([first]).mockResolvedValueOnce([next]);
-    mockRecover.mockImplementationOnce(async (_client, _symbol, _previous, _next, sink) => sink.gap(gap));
-    const ids: string[] = [];
-    Emitter.on('Trades', (_exchange, trade, acknowledge) => { ids.push(trade.tradeId); acknowledge(); });
-    const close = openSocket('binance', ['BTC/USDT:USDT']);
-    try {
-      await settle();
-      expect(mockGapRecord).toHaveBeenCalledWith('binance', 'BTC/USDT:USDT', gap);
-      expect(ids).toEqual(['1', '5']);
-      expect(mockCheckpointSave.mock.calls.map(([saved]) => saved.id)).toEqual(['1', '5']);
     } finally { close(); }
   });
 });

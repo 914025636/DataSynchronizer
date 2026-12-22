@@ -1,36 +1,11 @@
 import { Sender } from '@questdb/nodejs-client';
-import fetch from 'node-fetch';
 import { logger } from '../logger';
+import { queryQuestDB, QUESTDB_HOST, QUESTDB_PORT, QUESTDB_PROTOCOL } from './query';
 import { questdbMarketTables, QuestDBMarketTables } from './table_names';
-
-const DEFAULT_PORT_BY_PROTOCOL: Record<string, number> = {
-  http: 9000,
-  https: 9000,
-  tcp: 9009,
-  tcps: 9009,
-};
-
-const QUESTDB_PROTOCOL = (process.env.QUESTDB_PROTOCOL || 'http').toLowerCase();
-const QUESTDB_HOST = process.env.QUESTDB_HOST || 'localhost';
-const QUESTDB_PORT =
-  process.env.QUESTDB_PORT === undefined
-    ? DEFAULT_PORT_BY_PROTOCOL[QUESTDB_PROTOCOL] || DEFAULT_PORT_BY_PROTOCOL.tcp
-    : parseInt(process.env.QUESTDB_PORT, 10);
 
 const questdbMaxBufSize = Number(process.env.QUESTDB_MAX_BUFFER_SIZE || 524288000); // 500 MB default
 const configStr = `${QUESTDB_PROTOCOL}::addr=${QUESTDB_HOST}:${QUESTDB_PORT};auto_flush=off;max_buf_size=${questdbMaxBufSize};`;
 const schemaPromises = new Map<string, Promise<void>>();
-
-async function executeSchema(query: string): Promise<void> {
-  if (!['http', 'https'].includes(QUESTDB_PROTOCOL)) {
-    throw new Error('Reliable QuestDB ingestion requires QUESTDB_PROTOCOL=http and QUESTDB_PORT=9000');
-  }
-  const response = await fetch(`${QUESTDB_PROTOCOL}://${QUESTDB_HOST}:${QUESTDB_PORT}/exec?query=${encodeURIComponent(query)}`, {
-    timeout: 10000,
-  });
-  const result = await response.json();
-  if (!response.ok || result.error) throw new Error(result.error || `QuestDB schema HTTP ${response.status}`);
-}
 
 async function ensureTable(table: string, kind: 'trade' | 'orderbook'): Promise<void> {
   let pending = schemaPromises.get(table);
@@ -42,9 +17,9 @@ async function ensureTable(table: string, kind: 'trade' | 'orderbook'): Promise<
       const upsertKeys = kind === 'trade'
         ? 'ts, exchange, symbol, trade_id'
         : 'ts, exchange, symbol, update_type, side, price';
-      await executeSchema(`CREATE TABLE IF NOT EXISTS ${table} (ts TIMESTAMP, exchange SYMBOL, symbol SYMBOL, ${columns}) TIMESTAMP(ts) PARTITION BY DAY WAL`);
+      await queryQuestDB(`CREATE TABLE IF NOT EXISTS ${table} (ts TIMESTAMP, exchange SYMBOL, symbol SYMBOL, ${columns}) TIMESTAMP(ts) PARTITION BY DAY WAL`);
       // Replaces the legacy (ts, record_key) keys on existing tables.
-      await executeSchema(`ALTER TABLE ${table} DEDUP ENABLE UPSERT KEYS(${upsertKeys})`);
+      await queryQuestDB(`ALTER TABLE ${table} DEDUP ENABLE UPSERT KEYS(${upsertKeys})`);
     })().catch((error) => {
       schemaPromises.delete(table);
       throw error;

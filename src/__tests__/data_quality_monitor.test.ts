@@ -250,6 +250,37 @@ describe('DataQualityMonitor', () => {
     });
   });
 
+  describe('trades and books of one symbol', () => {
+    it('should follow their event times separately', () => {
+      const market = { exchange: 'binance', symbol: 'BTC/USDT', ingestedAt: 1700000000000 };
+      const trade = (eventTime: number) =>
+        monitor.validateTrade({
+          ...market,
+          eventTime,
+          tradeId: String(eventTime),
+          side: 'buy',
+          price: 100,
+          quantity: 1,
+        });
+      const book = (eventTime: number) =>
+        monitor.validateOrderbook({
+          ...market,
+          eventTime,
+          sequence: eventTime,
+          asks: [[101, 1]],
+          bids: [[99, 1]],
+          updateType: 'snapshot',
+        });
+      const wentBackwards = ({ results }: ReturnType<typeof trade>) =>
+        results.some(({ checkName, passed }) => checkName === 'timestamp-monotonicity' && !passed);
+
+      expect(wentBackwards(trade(1700000002000))).toBe(false);
+      expect(wentBackwards(book(1700000001000))).toBe(false);
+      expect(wentBackwards(trade(1700000002500))).toBe(false);
+      expect(wentBackwards(book(1700000000500))).toBe(true);
+    });
+  });
+
   describe('validation results', () => {
     it('should accumulate validation results', async () => {
       await monitor.start();

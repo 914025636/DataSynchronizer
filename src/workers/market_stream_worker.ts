@@ -17,6 +17,7 @@ const errorAgeMs = Number(process.env.REDIS_STREAM_ERROR_AGE_MS || 120000);
 const monitorIntervalMs = Number(process.env.REDIS_STREAM_MONITOR_INTERVAL_MS || 10000);
 const alertCooldownMs = Number(process.env.REDIS_STREAM_ALERT_COOLDOWN_MS || 60000);
 const pendingIdleMs = Number(process.env.REDIS_STREAM_PENDING_IDLE_MS || 30000);
+const qualityWarningIntervalMs = 60000;
 
 type AlertState = 'healthy' | 'warning' | 'error';
 
@@ -65,6 +66,8 @@ export class MarketStreamWorker {
 
   private qualityMonitor: DataQualityMonitor;
 
+  private qualityWarnings = new Map<string, { loggedAt: number; suppressed: number }>();
+
   constructor(options: StreamWorkerOptions = {}) {
     this.consumer = options.consumer || process.env.REDIS_MARKET_STREAM_CONSUMER || `worker-${process.pid}`;
     this.group = options.group || MARKET_STREAM_GROUP;
@@ -84,15 +87,21 @@ export class MarketStreamWorker {
     if (this.running) return;
     this.running = true;
     this.qualityMonitor.start();
-    await Promise.all(this.streams.map((stream) => this.client.ensureGroup(stream, this.group)));
+    await this.ensureGroups();
     this.monitorTimer = setInterval(() => {
       this.checkBacklog().catch((error: unknown) => logger.error('Redis stream backlog check failed', error));
       this.trimAcknowledged().catch((error: unknown) => logger.error('Redis stream trim failed', error));
     }, monitorIntervalMs);
     logger.info(`QuestDB market stream worker started: consumer=${this.consumer}`);
 
+    let groupsLost = false;
     while (this.running) {
       try {
+        if (groupsLost) {
+          await this.ensureGroups();
+          groupsLost = false;
+          logger.warn('Redis consumer groups were missing and have been recreated');
+        }
         for (const stream of this.streams) {
           const pending = await this.client.claimPending(stream, this.consumer, pendingIdleMs, this.group);
           if (pending.length > 0) await this.process([{ stream, entries: pending }]);
@@ -101,6 +110,8 @@ export class MarketStreamWorker {
         await this.process(results);
       } catch (error) {
         logger.error('QuestDB market stream worker loop failed', error);
+        // A Redis that lost its data, for example a replaced instance, has no consumer groups.
+        if (String(error).includes('NOGROUP')) groupsLost = true;
         if (this.running) await new Promise((resolve) => setTimeout(resolve, 1000));
       }
     }
@@ -113,6 +124,10 @@ export class MarketStreamWorker {
     this.qualityMonitor.stop();
     await this.client.close();
     logger.info('QuestDB market stream worker stopped');
+  }
+
+  private async ensureGroups(): Promise<void> {
+    await Promise.all(this.streams.map((stream) => this.client.ensureGroup(stream, this.group)));
   }
 
   private async process(results: { stream: string; entries: RedisStreamEntry[] }[]): Promise<void> {
@@ -143,7 +158,8 @@ export class MarketStreamWorker {
     if (parsed.length === 0) return;
     parsed.sort((left, right) => left.event.eventTime - right.event.eventTime);
 
-    // Warnings are advisory; only error-level quality results block persistence.
+    // Only an event that is broken in itself may be rejected. Checks that depend on earlier events must stay
+    // warnings: a batch that failed to write is validated again when it is retried.
     const writable = parsed.filter(({ event, stream, id, entry }) => {
       let validation;
       if (event.eventType === 'trade') {
@@ -176,13 +192,9 @@ export class MarketStreamWorker {
         return false;
       }
 
-      if (validation.hasWarnings) {
-        const warnings = validation.results
-          .filter((r) => !r.passed && r.severity === 'warning')
-          .map((r) => `${r.checkName}: ${r.message}`)
-          .join('; ');
-        logger.warn(`Data quality warning: stream=${stream} id=${id} warnings=${warnings}`);
-      }
+      validation.results
+        .filter((result) => !result.passed && result.severity === 'warning')
+        .forEach((result) => this.logQualityWarning(result.checkName, `${result.message}, stream=${stream} id=${id}`));
 
       return true;
     });
@@ -233,6 +245,19 @@ export class MarketStreamWorker {
     }
 
     for (const [stream, ids] of acknowledged) await this.client.acknowledge(stream, ids, this.group);
+  }
+
+  // A retried or backfilled batch can raise the same warning for thousands of events.
+  private logQualityWarning(checkName: string, message: string): void {
+    const now = Date.now();
+    const state = this.qualityWarnings.get(checkName);
+    if (state && now - state.loggedAt < qualityWarningIntervalMs) {
+      state.suppressed += 1;
+      return;
+    }
+    const suffix = state?.suppressed ? ` (${state.suppressed} similar warnings suppressed)` : '';
+    logger.warn(`Data quality warning: ${checkName}: ${message}${suffix}`);
+    this.qualityWarnings.set(checkName, { loggedAt: now, suppressed: 0 });
   }
 
   private async checkBacklog(): Promise<void> {

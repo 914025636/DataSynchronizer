@@ -67,15 +67,20 @@ class LivefeedAPI {
       this.tradepairs = tradepairs;
 
       for (const exchange of this.exchanges) {
-        if (typeof this.websocketAPI[exchange] !== 'undefined') {
-          logger.info(`Close old websocket ${exchange}`);
-          this.websocketAPI[exchange]();
-        }
-        // Open Websockets
-        const opened = await this.openWebsocketCandlestick(exchange);
+        // A misconfigured exchange must not keep the others from starting
+        try {
+          if (typeof this.websocketAPI[exchange] !== 'undefined') {
+            logger.info(`Close old websocket ${exchange}`);
+            this.websocketAPI[exchange]();
+          }
+          // Open Websockets
+          const opened = await this.openWebsocketCandlestick(exchange);
 
-        if (opened) {
-          logger.info(`Load new websocket for ${exchange}`);
+          if (opened) {
+            logger.info(`Load new websocket for ${exchange}`);
+          }
+        } catch (e) {
+          logger.error(`LiveFeed ${exchange} websocket error `, e);
         }
       }
     } catch (e) {

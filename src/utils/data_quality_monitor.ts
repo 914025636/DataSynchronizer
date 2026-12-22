@@ -32,6 +32,9 @@ type QualityStats = {
   warningsByType: Map<string, number>;
 };
 
+const describeCounts = (counts: Map<string, number>): string =>
+  Array.from(counts, ([type, count]) => `${type}: ${count}`).join(', ');
+
 /**
  * 数据质量监控器 - 集成所有检查逻辑
  */
@@ -42,7 +45,10 @@ export class DataQualityMonitor {
 
   private checkCounts = { totalChecks: 0, passedChecks: 0, failedChecks: 0, warnings: 0 };
 
-  private consistencyChecker: TimeSeriesConsistencyChecker;
+  // Trades and books of one symbol arrive interleaved, each with its own timeline.
+  private tradeConsistencyChecker = new TimeSeriesConsistencyChecker();
+
+  private orderbookConsistencyChecker = new TimeSeriesConsistencyChecker();
 
   private completenessChecker: DataCompletenessChecker;
 
@@ -50,7 +56,9 @@ export class DataQualityMonitor {
 
   private reportTimer: NodeJS.Timeout | null = null;
 
-  private lastReportTime = Date.now();
+  private reportedErrors = '';
+
+  private reportedWarnings = '';
 
   constructor(config: DataQualityConfig = {}) {
     this.config = {
@@ -71,7 +79,6 @@ export class DataQualityMonitor {
       warningsByType: new Map(),
     };
 
-    this.consistencyChecker = new TimeSeriesConsistencyChecker();
     this.completenessChecker = new DataCompletenessChecker();
     this.anomalyDetector = new DataAnomalyDetector();
   }
@@ -129,10 +136,10 @@ export class DataQualityMonitor {
     // 2. 一致性检查
     if (this.config.enableConsistencyChecks && trade.exchange && trade.symbol && trade.eventTime) {
       results.push(
-        this.consistencyChecker.checkMonotonicity(trade.exchange, trade.symbol, Number(trade.eventTime)),
+        this.tradeConsistencyChecker.checkMonotonicity(trade.exchange, trade.symbol, Number(trade.eventTime)),
       );
       results.push(
-        this.consistencyChecker.checkEventInterval(trade.exchange, trade.symbol, Number(trade.eventTime), 60000),
+        this.tradeConsistencyChecker.checkEventInterval(trade.exchange, trade.symbol, Number(trade.eventTime), 60000),
       );
     }
 
@@ -197,7 +204,11 @@ export class DataQualityMonitor {
     // 2. 一致性检查
     if (this.config.enableConsistencyChecks && orderbook.exchange && orderbook.symbol && orderbook.eventTime) {
       results.push(
-        this.consistencyChecker.checkMonotonicity(orderbook.exchange, orderbook.symbol, Number(orderbook.eventTime)),
+        this.orderbookConsistencyChecker.checkMonotonicity(
+          orderbook.exchange,
+          orderbook.symbol,
+          Number(orderbook.eventTime),
+        ),
       );
     }
 
@@ -277,21 +288,14 @@ export class DataQualityMonitor {
       });
     }
 
-    // 输出错误统计
-    if (this.stats.errorsByType.size > 0) {
-      const errorStats = Array.from(this.stats.errorsByType.entries()).map(([type, count]) => `${type}: ${count}`);
-      logger.error('错误统计', { 错误: errorStats });
-    }
+    // 累计数没有变化时不重复输出
+    const errors = describeCounts(this.stats.errorsByType);
+    if (errors !== this.reportedErrors) logger.error(`错误统计（累计）: ${errors}`);
+    this.reportedErrors = errors;
 
-    // 输出警告统计
-    if (this.stats.warningsByType.size > 0) {
-      const warningStats = Array.from(this.stats.warningsByType.entries()).map(
-        ([type, count]) => `${type}: ${count}`,
-      );
-      logger.warn('警告统计', { 警告: warningStats });
-    }
-
-    this.lastReportTime = Date.now();
+    const warnings = describeCounts(this.stats.warningsByType);
+    if (warnings !== this.reportedWarnings) logger.warn(`警告统计（累计）: ${warnings}`);
+    this.reportedWarnings = warnings;
   }
 
   /**
@@ -323,7 +327,8 @@ export class DataQualityMonitor {
       warningsByType: new Map(),
     };
     this.checkCounts = { totalChecks: 0, passedChecks: 0, failedChecks: 0, warnings: 0 };
-    this.consistencyChecker.reset();
+    this.tradeConsistencyChecker.reset();
+    this.orderbookConsistencyChecker.reset();
     this.completenessChecker.reset();
     this.anomalyDetector.reset();
   }

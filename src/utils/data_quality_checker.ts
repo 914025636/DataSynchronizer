@@ -344,6 +344,7 @@ export class TimeSeriesConsistencyChecker {
 
   /**
    * 检查事件时间是否单调递增
+   * 只告警：写入失败后的重试和补缺口都会晚到，拦截会丢掉真实数据
    */
   checkMonotonicity(exchange: string, symbol: string, eventTime: number): QualityCheckResult {
     const key = `${exchange}:${symbol}`;
@@ -354,7 +355,7 @@ export class TimeSeriesConsistencyChecker {
         passed: false,
         checkName: 'timestamp-monotonicity',
         message: `Event timestamp went backwards: ${lastTime} -> ${eventTime}`,
-        severity: 'error',
+        severity: 'warning',
         details: { exchange, symbol, lastTime, eventTime },
         timestamp: Date.now(),
       };
@@ -450,6 +451,7 @@ export class DataCompletenessChecker {
 
   /**
    * 检查trade ID是否重复
+   * 只告警：见过的 ID 不代表已写入，去重由 QuestDB 的 UPSERT KEYS 负责
    */
   checkTradeIdDuplicate(exchange: string, symbol: string, tradeId: string): QualityCheckResult {
     const key = `${exchange}:${symbol}:${tradeId}`;
@@ -459,7 +461,7 @@ export class DataCompletenessChecker {
         passed: false,
         checkName: 'trade-id-duplicate',
         message: 'Duplicate trade ID detected',
-        severity: 'error',
+        severity: 'warning',
         details: { exchange, symbol, tradeId },
         timestamp: Date.now(),
       };

@@ -1,8 +1,8 @@
 import * as ccxt from 'ccxt';
-import { existsSync, mkdirSync, promises as fsp, readFileSync } from 'fs';
+import { mkdirSync } from 'fs';
 import { createHash } from 'crypto';
 import { join, resolve } from 'path';
-import { renameWithRetry } from '../utils/fs_retry';
+import { readStateFile, writeStateFile } from '../utils/state_file';
 
 export class TradeCheckpoint {
   private readonly filename: string;
@@ -13,20 +13,11 @@ export class TradeCheckpoint {
   }
 
   load(): ccxt.Trade | undefined {
-    if (!existsSync(this.filename)) return undefined;
-    return JSON.parse(readFileSync(this.filename, 'utf8'));
+    return readStateFile<ccxt.Trade>(this.filename, (trade) => Number(trade?.id) > 0);
   }
 
   async save(trade: ccxt.Trade): Promise<void> {
-    const temporary = `${this.filename}.tmp`;
-    const handle = await fsp.open(temporary, 'w');
-    try {
-      await handle.writeFile(JSON.stringify({ id: trade.id, timestamp: trade.timestamp, symbol: trade.symbol }));
-      await handle.sync();
-    } finally {
-      await handle.close();
-    }
-    await renameWithRetry(temporary, this.filename);
+    await writeStateFile(this.filename, { id: trade.id, timestamp: trade.timestamp, symbol: trade.symbol });
   }
 }
 
@@ -36,32 +27,8 @@ export type TradeGap = {
   // Last trade before and first trade after the missing range
   fromTimestamp?: number;
   toTimestamp?: number;
-  reason: string;
-};
-
-// Durable record of trade ranges recovery could not fill, so missing data is never silent
-export class TradeGapLog {
-  private readonly filename: string;
-
-  constructor(directory = resolve(process.env.MARKET_OUTBOX_DIRECTORY || '.market-outbox', 'gaps')) {
-    mkdirSync(directory, { recursive: true });
-    this.filename = join(directory, 'trade_gaps.jsonl');
-  }
-
-  async record(exchange: string, symbol: string, gap: TradeGap): Promise<void> {
-    const handle = await fsp.open(this.filename, 'a');
-    try {
-      await handle.writeFile(`${JSON.stringify({ exchange, symbol, ...gap, recordedAt: Date.now() })}\n`);
-      await handle.sync();
-    } finally {
-      await handle.close();
-    }
-  }
-}
-
-export type RecoverySink = {
-  trades: (trades: ccxt.Trade[]) => Promise<void>;
-  gap: (gap: TradeGap) => Promise<void>;
+  // Why a retry cannot fill it
+  reason?: string;
 };
 
 // A page holds every market trade with an ID from lowerBound to upperBound
@@ -78,14 +45,12 @@ const toPage = (trades: ccxt.Trade[], lowerBound?: number): TradePage => {
 
 const covers = (page: TradePage, id: number): boolean => page.lowerBound <= id && id <= page.upperBound;
 
-// Retrying cannot fix missing credentials, unsupported endpoints, rejected parameters, or rate limits
-const isPermanentError = (error: unknown): boolean =>
+// Retrying cannot fix missing credentials, unsupported endpoints or rejected parameters
+export const isPermanentError = (error: unknown): boolean =>
   error instanceof ccxt.AuthenticationError
   || error instanceof ccxt.NotSupported
   || error instanceof ccxt.BadRequest
-  || error instanceof ccxt.OperationRejected
-  || error instanceof ccxt.DDoSProtection
-  || error instanceof ccxt.RateLimitExceeded;
+  || error instanceof ccxt.OperationRejected;
 
 async function fetchHistoricalTrades(client: ccxt.Exchange, symbol: string, prefix: string, fromId: number): Promise<ccxt.Trade[]> {
   if (prefix === 'public' && !client.apiKey) {
@@ -99,78 +64,42 @@ async function fetchHistoricalTrades(client: ccxt.Exchange, symbol: string, pref
   return client.fetchTrades(symbol, undefined, 1000, { fetchTradesMethod: `${prefix}GetHistoricalTrades`, fromId: String(fromId) });
 }
 
-// Delivers the trades between previous and next page by page; ranges that cannot be fetched are reported as gaps
+// Fetches the trades of a gap page by page; `store` receives them with the first and last ID they complete
 export async function recoverBinanceTrades(
-  client: ccxt.Exchange, symbol: string, previous: ccxt.Trade, next: ccxt.Trade, sink: RecoverySink,
+  client: ccxt.Exchange,
+  symbol: string,
+  gap: TradeGap,
+  store: (trades: ccxt.Trade[], fromId: number, toId: number) => Promise<void>,
 ): Promise<void> {
-  const previousId = Number(previous.id);
-  const nextId = Number(next.id);
-  if (!Number.isSafeInteger(previousId) || !Number.isSafeInteger(nextId)) throw new Error('Unsafe Binance trade ID');
-  if (nextId <= previousId + 1) return;
   // Contract streams carry non-market IDs that REST never returns, so contract pages may skip IDs
   const contract = symbol.includes(':');
   const prefix = contract ? 'fapiPublic' : 'public';
   const unresolved = (id: number): Error => new Error(`Binance trade gap unresolved: ${symbol} fromId=${id}`);
-  let latest: TradePage;
-  try {
-    latest = toPage(await client.fetchTrades(symbol, undefined, 1000, { fetchTradesMethod: `${prefix}GetTrades` }));
-  } catch (error) {
-    if (!isPermanentError(error)) throw error;
-    // Rate-limited or permanently failing; record the entire gap and bail out
-    await sink.gap({
-      fromId: previousId + 1,
-      toId: nextId - 1,
-      fromTimestamp: previous.timestamp,
-      toTimestamp: next.timestamp,
-      reason: (error as Error).message,
-    });
-    return;
+  let { fromId, toId } = gap;
+
+  // Returns the last ID that the page completes
+  const storePage = async (page: TradePage, first: number): Promise<number> => {
+    const last = Math.min(page.upperBound, toId);
+    const trades = page.trades.filter(({ id }) => Number(id) >= first && Number(id) <= last);
+    const contiguous = trades.length === last - first + 1 && trades.every(({ id }, index) => Number(id) === first + index);
+    if (!contract && !contiguous) throw unresolved(first);
+    await store(trades, first, last);
+    return last;
+  };
+
+  const latest = toPage(await client.fetchTrades(symbol, undefined, 1000, { fetchTradesMethod: `${prefix}GetTrades` }));
+  // Every host serves the newest trades, even without a key, but they soon move on, so these come first
+  if (fromId < latest.lowerBound && covers(latest, toId)) {
+    await storePage(latest, latest.lowerBound);
+    toId = latest.lowerBound - 1;
   }
-  let cursor = previousId + 1;
-  let lastTimestamp = previous.timestamp;
-  let page = latest;
-  while (cursor < nextId) {
-    if (!covers(page, cursor)) {
-      // The stream can run ahead of REST; a later retry sees the missing trades
-      if (cursor > latest.upperBound) throw unresolved(cursor);
-      if (covers(latest, cursor)) {
-        page = latest;
-      } else {
-        try {
-          page = toPage(await fetchHistoricalTrades(client, symbol, prefix, cursor), cursor);
-        } catch (error) {
-          if (!isPermanentError(error)) throw error;
-          // Keep what the recent window still covers and record the rest as a gap
-          const resume = Math.min(latest.lowerBound, nextId);
-          await sink.gap({
-            fromId: cursor,
-            toId: resume - 1,
-            fromTimestamp: lastTimestamp,
-            toTimestamp: resume === nextId ? next.timestamp : latest.trades[0].timestamp,
-            reason: (error as Error).message,
-          });
-          cursor = resume;
-          page = latest;
-          continue;
-        }
-        if (page.upperBound < cursor) throw unresolved(cursor);
-      }
-    }
-    const recovered: ccxt.Trade[] = [];
-    for (const trade of page.trades) {
-      const id = Number(trade.id);
-      if (id < cursor) continue;
-      if (id >= nextId) break;
-      if (!contract && id !== cursor) throw unresolved(cursor);
-      recovered.push(trade);
-      cursor = id + 1;
-    }
-    // A covering contract page proves the IDs it lacks are non-market trades
-    if (contract) cursor = Math.min(page.upperBound + 1, nextId);
-    else if (cursor < nextId && cursor <= page.upperBound) throw unresolved(cursor);
-    if (recovered.length) {
-      await sink.trades(recovered);
-      lastTimestamp = recovered[recovered.length - 1].timestamp;
-    }
+  while (fromId <= toId) {
+    // The stream can run ahead of REST; a later retry sees the missing trades
+    if (fromId > latest.upperBound) throw unresolved(fromId);
+    const page = covers(latest, fromId)
+      ? latest
+      : toPage(await fetchHistoricalTrades(client, symbol, prefix, fromId), fromId);
+    if (page.upperBound < fromId) throw unresolved(fromId);
+    fromId = (await storePage(page, fromId)) + 1;
   }
 }
