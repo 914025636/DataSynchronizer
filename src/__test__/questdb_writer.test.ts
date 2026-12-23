@@ -1,5 +1,16 @@
 const tableCalls: string[] = [];
-jest.mock('node-fetch', () => jest.fn().mockResolvedValue({ ok: true, json: async () => ({}) }));
+const queries: string[] = [];
+// Deduplication keys that QuestDB reports for a table
+const dedupKeys = new Map<string, string[]>();
+
+jest.mock('node-fetch', () =>
+  jest.fn(async (url: string) => {
+    const query = decodeURIComponent(url.split('query=')[1]);
+    queries.push(query);
+    const [, table] = /table_columns\('(\w+)'\)/.exec(query) || [];
+    return { ok: true, json: async () => ({ dataset: (dedupKeys.get(table) || []).map((key) => [key]) }) };
+  }),
+);
 
 type MockSender = {
   connect: jest.Mock;
@@ -50,6 +61,7 @@ describe('QuestDBWriter market routing', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     tableCalls.length = 0;
+    queries.length = 0;
   });
 
   afterAll(async () => {
@@ -115,17 +127,43 @@ describe('QuestDBWriter market routing', () => {
     await expect(QuestDBWriter.flush()).rejects.toThrow('flush failed');
   });
 
-  it('deduplicates on natural keys without writing a hashed record key', async () => {
-    const fetchMock = jest.requireMock('node-fetch') as jest.Mock;
+  it('creates tables that deduplicate on natural keys without writing a hashed record key', async () => {
     await QuestDBWriter.writeTrade('kraken', 'SOL/USDT', 'buy', '100', '1', 'dedup-1', 2000);
     await QuestDBWriter.writeOrderbookDelta('kraken', 'SOL/USDT', [[100, 1]], [[99, 0]], 3000, 20);
-    const queries = fetchMock.mock.calls.map(([url]) => decodeURIComponent(String(url).split('query=')[1]));
+    const [trades, orderbook] = queries.filter((query) => query.startsWith('CREATE TABLE'));
 
-    expect(queries).toContain('ALTER TABLE kraken_sol_usdt_spot_trades DEDUP ENABLE UPSERT KEYS(ts, exchange, symbol, trade_id)');
-    expect(queries).toContain(
-      'ALTER TABLE kraken_sol_usdt_spot_orderbook_delta DEDUP ENABLE UPSERT KEYS(ts, exchange, symbol, update_type, side, price)',
+    expect(trades).toMatch(/ kraken_sol_usdt_spot_trades .* WAL DEDUP UPSERT KEYS\(ts, exchange, symbol, trade_id\)$/);
+    expect(orderbook).toMatch(
+      / kraken_sol_usdt_spot_orderbook_delta .* WAL DEDUP UPSERT KEYS\(ts, exchange, symbol, update_type, side, price\)$/,
     );
     expect(queries.join('\n')).not.toContain('record_key');
     expect(sender.symbol.mock.calls.map(([name]) => name)).not.toContain('record_key');
+  });
+
+  it('does not alter a table that already has the natural keys', async () => {
+    // QuestDB lists them in the order of the columns
+    dedupKeys.set('kraken_ada_usdt_spot_trades', ['ts', 'exchange', 'symbol', 'trade_id']);
+    dedupKeys.set('kraken_ada_usdt_spot_orderbook_delta', ['ts', 'exchange', 'symbol', 'side', 'update_type', 'price']);
+
+    await QuestDBWriter.writeTrade('kraken', 'ADA/USDT', 'buy', '100', '1', 'dedup-2', 2000);
+    await QuestDBWriter.writeOrderbookDelta('kraken', 'ADA/USDT', [[100, 1]], [[99, 0]], 3000, 20);
+
+    expect(tableCalls).toContain('kraken_ada_usdt_spot_trades');
+    expect(tableCalls).toContain('kraken_ada_usdt_spot_orderbook_delta');
+    expect(queries.filter((query) => query.startsWith('ALTER TABLE'))).toEqual([]);
+  });
+
+  it('replaces legacy keys and enables missing deduplication once', async () => {
+    dedupKeys.set('kraken_dot_usdt_spot_trades', ['ts', 'record_key']);
+    dedupKeys.set('kraken_dot_usdt_spot_orderbook_delta', []);
+
+    await QuestDBWriter.writeTrade('kraken', 'DOT/USDT', 'buy', '100', '1', 'dedup-3', 2000);
+    await QuestDBWriter.writeTrade('kraken', 'DOT/USDT', 'buy', '100', '1', 'dedup-4', 2001);
+    await QuestDBWriter.writeOrderbookDelta('kraken', 'DOT/USDT', [[100, 1]], [[99, 0]], 3000, 20);
+
+    expect(queries.filter((query) => query.startsWith('ALTER TABLE'))).toEqual([
+      'ALTER TABLE kraken_dot_usdt_spot_trades DEDUP ENABLE UPSERT KEYS(ts, exchange, symbol, trade_id)',
+      'ALTER TABLE kraken_dot_usdt_spot_orderbook_delta DEDUP ENABLE UPSERT KEYS(ts, exchange, symbol, update_type, side, price)',
+    ]);
   });
 });

@@ -78,9 +78,17 @@ each key. Older duplicates rely on QuestDB's persistent deduplication keys.
 QuestDB flushes every write batch before resolving its tasks. The consumer ACKs
 only after the complete batch succeeds. WAL deduplication uses existing columns:
 trades on (ts, exchange, symbol, trade_id) and orderbook rows on
-(ts, exchange, symbol, update_type, side, price). Startup replaces the legacy
-(ts, record_key) keys on existing tables; the record_key column is no longer
-written and may be dropped manually. Existing duplicates are not cleaned.
+(ts, exchange, symbol, update_type, side, price). New tables are created with these
+keys. Startup alters an existing table only if its keys differ, such as the legacy
+(ts, record_key); the record_key column is no longer written and may be dropped
+manually. Existing duplicates are not cleaned.
+
+After a power failure, avoid ALTER TABLE on the market tables. QuestDB can lose count
+of the structure changes in its log and then suspends the table at the next one, even
+if it changes nothing. New rows stay in the WAL and are missing from queries. While
+errorMessage in wal_tables() says "unexpected new WAL structure version", run
+`ALTER TABLE <table> RESUME WAL FROM TXN <writerTxn + 2>`. It skips the refused change
+but no rows.
 
 ## Binance raw trade recovery
 

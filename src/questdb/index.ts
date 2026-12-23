@@ -1,4 +1,5 @@
 import { Sender } from '@questdb/nodejs-client';
+import { xor } from 'lodash';
 import { logger } from '../logger';
 import { queryQuestDB, QUESTDB_HOST, QUESTDB_PORT, QUESTDB_PROTOCOL } from './query';
 import { questdbMarketTables, QuestDBMarketTables } from './table_names';
@@ -15,11 +16,18 @@ async function ensureTable(table: string, kind: 'trade' | 'orderbook'): Promise<
         ? 'side SYMBOL, price DOUBLE, quantity DOUBLE, trade_id STRING'
         : 'side SYMBOL, update_type SYMBOL, price DOUBLE, qty DOUBLE, sequence DOUBLE, source_update_count DOUBLE';
       const upsertKeys = kind === 'trade'
-        ? 'ts, exchange, symbol, trade_id'
-        : 'ts, exchange, symbol, update_type, side, price';
-      await queryQuestDB(`CREATE TABLE IF NOT EXISTS ${table} (ts TIMESTAMP, exchange SYMBOL, symbol SYMBOL, ${columns}) TIMESTAMP(ts) PARTITION BY DAY WAL`);
-      // Replaces the legacy (ts, record_key) keys on existing tables.
-      await queryQuestDB(`ALTER TABLE ${table} DEDUP ENABLE UPSERT KEYS(${upsertKeys})`);
+        ? ['ts', 'exchange', 'symbol', 'trade_id']
+        : ['ts', 'exchange', 'symbol', 'update_type', 'side', 'price'];
+      const dedup = `UPSERT KEYS(${upsertKeys.join(', ')})`;
+      await queryQuestDB(`CREATE TABLE IF NOT EXISTS ${table} (ts TIMESTAMP, exchange SYMBOL, symbol SYMBOL, ${columns}) TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP ${dedup}`);
+
+      // Every ALTER adds a structure change to the log of the table, even if nothing changes. A power failure can make
+      // QuestDB lose count of these changes, and the next one then suspends the table. So only keys that differ are
+      // replaced, such as the legacy (ts, record_key).
+      const currentKeys = await queryQuestDB(`SELECT "column" FROM table_columns('${table}') WHERE upsertKey`);
+      if (xor(currentKeys.map(([name]) => name), upsertKeys).length > 0) {
+        await queryQuestDB(`ALTER TABLE ${table} DEDUP ENABLE ${dedup}`);
+      }
     })().catch((error) => {
       schemaPromises.delete(table);
       throw error;
