@@ -113,14 +113,21 @@ Spot historical trades are requested unsigned when BINANCE_API_KEY is absent,
 because Binance serves them without a key. Futures historical trades require
 BINANCE_API_KEY; configure it locally with minimum read-only permissions and never
 commit it. Transient errors (network, REST lagging the stream) are retried with
-growing delays of up to ten minutes; a rate limit pauses the whole queue for at least
-a minute. The part of a gap that the last 1000 trades still cover is stored first.
+growing delays of up to ten minutes. The part of a gap that the last 1000 trades still
+cover is stored first.
 After an error that retrying cannot fix (missing credentials, unsupported endpoints,
 rejected parameters) the rest of the range stays queued and gets a new chance after a
 restart. Gaps that earlier versions only noted in trade_gaps.jsonl are imported once.
 The monitor reports gaps that are older than six hours. Full coverage still depends on exchange history retention. This
 recovery implementation is Binance-specific; other exchanges retain their
 existing live-only behavior.
+
+Binance limits the requests of an address per clock minute, and programs behind the
+same address share that limit. Once half of it is used, the backfill pauses until the
+next minute and leaves the rest for downloading order books. After a 429 answer it
+continues when the limit ends. The log names each pause and the used share; pauses in
+most minutes mean that another program uses the limit, because the backfill alone stays
+below half.
 
 When the main hosts fail at startup, or later three times in a row, spot streams and
 requests switch to data-stream.binance.vision and data-api.binance.vision. Those
@@ -144,7 +151,10 @@ alone. HTTP/database integration must be verified with the native services befor
 claiming production completeness.
 
 Each stream has its own connection. One that stays silent for 30 seconds (books) or
-two minutes (trades) reconnects without interrupting the others.
+two minutes (trades) reconnects without interrupting the others. A book also reconnects
+when it misses an update, and has to be downloaded before it is recorded again. If the
+request limit is used up, that waits for the next full minute, or for the end of a ban
+but no longer than ten minutes at a time, because the address may have changed.
 
 Binance streams only changes, so levels outside the downloaded book are unknown. The
 producer subscribes to 5000 levels for spot and 1000 for contracts and stores the best

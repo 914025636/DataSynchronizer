@@ -1,11 +1,10 @@
 import { logger } from '../../logger';
 import { sleep } from '../../utils/sleep';
-import { ConnectionRoute, isRateLimitError, ProExchange } from '../ccxt_client';
+import { ConnectionRoute, isRateLimitError, ProExchange, rateLimitDelayMs } from '../ccxt_client';
 
 const retryBaseDelay = Number(process.env.CCXT_WEBSOCKET_RETRY_BASE_MS || 1000);
 const retryMaxDelay = Number(process.env.CCXT_WEBSOCKET_RETRY_MAX_MS || 30 * 1000);
 const retryJitter = Number(process.env.CCXT_WEBSOCKET_RETRY_JITTER || 0.25);
-const rateLimitDelay = 60 * 1000;
 const errorLogWindow = Number(process.env.CCXT_WEBSOCKET_ERROR_WINDOW_MS || 30 * 1000);
 const idleExitEnabled = process.env.CCXT_WEBSOCKET_IDLE_EXIT === '1';
 const refreshInterval = Number(process.env.ORDERBOOK_REFRESH_INTERVAL_MS || 15 * 1000);
@@ -14,11 +13,12 @@ const failuresPerRoute = 3;
 const stableConnectionTime = 60 * 1000;
 const loggedErrorTimes = new Map<string, number>();
 
-export const retryDelayMs = (failures: number, error?: unknown): number => {
+// `headers` came with the last response, which a rate limit error needs to tell when the limit ends
+export const retryDelayMs = (failures: number, error?: unknown, headers?: Record<string, string>): number => {
+  // Every second counts for an order book, but requests sent while rate limited can lead to a ban
+  if (isRateLimitError(error)) return rateLimitDelayMs(error, headers);
   const delay = Math.min(retryBaseDelay * 2 ** failures, retryMaxDelay);
-  // Requests sent while rate limited prolong the limit
-  const required = isRateLimitError(error) ? Math.max(delay, rateLimitDelay) : delay;
-  return Math.round(required * (1 + retryJitter * Math.random()));
+  return Math.round(delay * (1 + retryJitter * Math.random()));
 };
 
 export const logRecoverableError = (key: string, message: string, error: unknown): void => {
@@ -84,9 +84,13 @@ export class MarketStream {
       logger.error(`${this.label} idle watchdog is configured to exit the process`);
       process.exit(1);
     }
+    const delay = retryDelayMs(this.failures, error, this.client?.last_response_headers);
+    // The error itself is not logged when it closely follows the one that dropped the connection
+    if (isRateLimitError(error)) {
+      logger.warn(`${this.label} hit the request limit; reconnecting in ${Math.ceil(delay / 1000)}s`);
+    }
     this.drop(this.client);
     this.client = undefined;
-    const delay = retryDelayMs(this.failures, error);
     this.failures += 1;
     if (this.routes.length > 1 && this.failures % failuresPerRoute === 0) {
       this.route = (this.route + 1) % this.routes.length;
@@ -99,10 +103,10 @@ export class MarketStream {
   refresh(request: (client: ProExchange) => Promise<unknown>): void {
     if (this.closed || this.refreshing || this.replacement || Date.now() < this.nextRefreshAt) return;
     const client = this.connect(this.routes[this.route]);
-    const finish = (failures: number): void => {
+    const finish = (failures: number, delay = Math.min(refreshInterval * 2 ** failures, refreshMaxInterval)): void => {
       this.refreshing = false;
       this.refreshFailures = failures;
-      this.nextRefreshAt = Date.now() + Math.min(refreshInterval * 2 ** failures, refreshMaxInterval);
+      this.nextRefreshAt = Date.now() + delay;
     };
 
     this.refreshing = true;
@@ -113,7 +117,11 @@ export class MarketStream {
         else this.replacement = client;
       },
       (error) => {
-        finish(this.refreshFailures + 1);
+        if (isRateLimitError(error)) {
+          finish(this.refreshFailures, rateLimitDelayMs(error, client.last_response_headers));
+        } else {
+          finish(this.refreshFailures + 1);
+        }
         this.drop(client);
         if (!this.closed) logRecoverableError(`${this.label}:refresh`, `${this.label} refresh failed`, error);
       },

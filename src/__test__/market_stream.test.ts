@@ -22,6 +22,10 @@ const createConnections = () => {
 };
 const routes = [{ name: 'main', publicHosts: false, proxied: true }];
 const watch = (client: unknown) => (client as Connection).watch();
+const rateLimited = () => Object.assign(
+  new Error('binance 429 Too Many Requests {"code":-1003,"msg":"Too many requests"}'),
+  { name: 'DDoSProtection' },
+);
 
 describe('MarketStream', () => {
   beforeEach(() => jest.useFakeTimers());
@@ -93,16 +97,44 @@ describe('MarketStream', () => {
     expect(delays[3]).toBeLessThan(2000);
   });
 
-  it('waits at least a minute after a rate limit', async () => {
-    const { connect } = createConnections();
+  it('reconnects with the next full minute after a rate limit, however often it happens', async () => {
+    jest.setSystemTime(Date.parse('2026-12-24T07:49:23Z'));
+    const { connections, connect } = createConnections();
     const stream = new MarketStream('test rate limit', connect, routes, 0, 30000);
-    let finished = false;
-    stream.failed(Object.assign(new Error('429'), { name: 'DDoSProtection' })).then(() => { finished = true; });
-    jest.advanceTimersByTime(59000);
-    await settle();
-    expect(finished).toBe(false);
-    jest.advanceTimersByTime(17000);
-    await settle();
-    expect(finished).toBe(true);
+    const reconnectedAt: string[] = [];
+    const failLimited = async (headers = {}) => {
+      const update = stream.next(watch);
+      Object.assign(connections[connections.length - 1], { last_response_headers: headers }).deliver('update');
+      await update;
+      let finished = false;
+      stream.failed(rateLimited()).then(() => { finished = true; });
+      while (!finished) { jest.advanceTimersByTime(250); await settle(); }
+      reconnectedAt.push(new Date().toISOString().slice(11, 19));
+    };
+    await failLimited();
+    await failLimited();
+    await failLimited({ 'Retry-After': '20' });
+    expect(reconnectedAt).toEqual(['07:50:01', '07:51:01', '07:51:22']);
+  });
+
+  it('refreshes with the next full minute after a rate limit, however often it happens', async () => {
+    jest.setSystemTime(Date.parse('2026-12-24T07:49:48Z'));
+    const { connections, connect } = createConnections();
+    const stream = new MarketStream('test limited refresh', connect, routes, 0, 30000);
+    const first = stream.next(watch);
+    connections[0].deliver('old 1');
+    await first;
+
+    const refreshedAt: string[] = [];
+    for (let second = 0; second < 150; second += 1) {
+      stream.refresh(() => {
+        refreshedAt.push(new Date().toISOString().slice(11, 19));
+        return Promise.reject(rateLimited());
+      });
+      await settle();
+      jest.advanceTimersByTime(1000);
+    }
+    expect(refreshedAt).toEqual(['07:49:48', '07:50:01', '07:51:01', '07:52:01']);
+    expect(connections[0].close).not.toHaveBeenCalled();
   });
 });

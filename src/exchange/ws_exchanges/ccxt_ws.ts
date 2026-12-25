@@ -341,7 +341,7 @@ const openMarkets = (exchangeName: string, symbols: string[], contract: boolean)
         return;
       } catch (err) {
         if (!closed) {
-          const delay = retryDelayMs(failures, err);
+          const delay = retryDelayMs(failures, err, loader.last_response_headers);
           failures += 1;
           // Nothing is recorded yet, so every failure moves on to the next route
           route = (route + 1) % routes.length;

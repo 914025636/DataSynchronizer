@@ -4,7 +4,7 @@ import { join } from 'path';
 import { logger } from '../logger';
 import { sleep } from '../utils/sleep';
 import { readStateFile, writeStateFile } from '../utils/state_file';
-import { isRateLimitError } from './ccxt_client';
+import { isRateLimitError, rateLimitDelayMs, untilNextMinuteMs, usedRequestLimit } from './ccxt_client';
 import { QueuedGap, tradeGapDirectory } from './trade_gaps';
 import { isPermanentError, recoverBinanceTrades, TradeGap } from './trade_recovery';
 
@@ -12,9 +12,11 @@ import { isPermanentError, recoverBinanceTrades, TradeGap } from './trade_recove
 const pageDelay = 1000;
 // A long gap is interrupted after this many pages to let newer ones go first
 const pagesPerRound = 30;
+// An order book that loses its stream records nothing until it can be downloaded again, so the rest of the request
+// limit stays free for that. Other programs on this address use the same limit.
+const maxLimitShare = 0.5;
 const retryBaseDelay = 2 * 1000;
 const retryMaxDelay = 10 * 60 * 1000;
-const rateLimitDelay = 60 * 1000;
 
 class RoundFinished extends Error {}
 
@@ -59,23 +61,30 @@ export class TradeBackfill {
       const now = Date.now();
       const gap = this.queue.find((item) => symbols.includes(item.symbol) && (this.retries.get(item)?.at || 0) <= now);
       if (gap && pausedUntil <= now) {
+        let client: ccxt.Exchange | undefined;
         try {
-          await this.fill(clients[route](), gap, emit);
+          client = clients[route]();
+          pausedUntil = await this.fill(client, gap, emit);
           this.retries.delete(gap);
         } catch (error) {
           const range = `${this.exchange} trade gap for ${gap.symbol}, IDs ${gap.fromId}-${gap.toId}`;
           const failures = (this.retries.get(gap)?.failures || 0) + 1;
-          const delay = Math.min(retryBaseDelay * 2 ** (failures - 1), retryMaxDelay);
           route = (route + 1) % clients.length;
-          if (isPermanentError(error)) {
+          if (isRateLimitError(error)) {
+            // Says nothing about the gap, so it does not count as a failed attempt
+            const { message } = error as Error;
+            const pause = rateLimitDelayMs(error, client?.last_response_headers);
+            pausedUntil = Date.now() + pause;
+            logger.warn(`${range}: request limit reached, continues in ${Math.ceil(pause / 1000)}s: ${message}`);
+          } else if (isPermanentError(error)) {
             this.retries.set(gap, { failures, at: Infinity });
             logger.error(`${range} cannot be filled until the next start`, error);
             // Only the monitor reads the reason, so failing to save it changes nothing
             Object.assign(gap, { reason: (error as Error).message });
             await this.save().catch(() => undefined);
           } else {
+            const delay = Math.min(retryBaseDelay * 2 ** (failures - 1), retryMaxDelay);
             this.retries.set(gap, { failures, at: Date.now() + delay });
-            if (isRateLimitError(error)) pausedUntil = Date.now() + Math.max(delay, rateLimitDelay);
             // REST lags behind the stream, so the first attempts at a fresh gap often fail
             if (failures < 3) logger.info(`${range}: attempt ${failures} failed: ${(error as Error).message}`);
             else logger.error(`${range}: attempt ${failures} failed`, error);
@@ -86,23 +95,40 @@ export class TradeBackfill {
     }
   }
 
-  private async fill(client: ccxt.Exchange, gap: QueuedGap, emit: (trade: ccxt.Trade) => Promise<void>): Promise<void> {
+  // Returns the time before which no further request may be sent, or 0
+  private async fill(
+    client: ccxt.Exchange,
+    gap: QueuedGap,
+    emit: (trade: ccxt.Trade) => Promise<void>,
+  ): Promise<number> {
     const { symbol, toId } = gap;
+    const contract = symbol.includes(':');
     let pages = 0;
+    let pausedUntil = 0;
 
     try {
       await recoverBinanceTrades(client, symbol, gap, async (trades, first, last) => {
+        const headers = client.last_response_headers;
+        const share = usedRequestLimit(contract, headers);
+        if (share >= maxLimitShare) {
+          const pause = untilNextMinuteMs(headers);
+          pausedUntil = Date.now() + pause;
+          const market = `${this.exchange} ${contract ? 'contract' : 'spot'}`;
+          const used = `${Math.round(share * 100)}% of the request limit is used`;
+          logger.info(`${market} trade backfill pauses for ${Math.ceil(pause / 1000)}s: ${used}`);
+        }
         await Promise.all(trades.map(emit));
         await this.markStored(gap, trades, first, last);
         await sleep(pageDelay);
         pages += 1;
-        if (pages >= pagesPerRound) throw new RoundFinished();
+        if (gap.fromId <= gap.toId && (pausedUntil > 0 || pages >= pagesPerRound)) throw new RoundFinished();
       });
     } catch (error) {
-      if (error instanceof RoundFinished) return;
+      if (error instanceof RoundFinished) return pausedUntil;
       throw error;
     }
     logger.info(`${this.exchange} trade gap for ${symbol} finished up to ID ${toId}`);
+    return pausedUntil;
   }
 
   // The gap can grow while its trades are requested, so the stored range is cut out of its present bounds

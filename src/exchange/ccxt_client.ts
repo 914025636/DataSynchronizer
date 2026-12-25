@@ -12,6 +12,39 @@ type ProExchangeConstructor = new (config?: Record<string, unknown>) => ProExcha
 export const isRateLimitError = (error: unknown): boolean =>
   ['DDoSProtection', 'RateLimitExceeded'].includes((error as { name?: string } | null)?.name || '');
 
+type ResponseHeaders = Record<string, string | undefined>;
+
+const minute = 60 * 1000;
+// A ban can last for days, but it counts for one address, and a VPN may change that at any time
+const longestWait = 10 * minute;
+// Headers carry whole seconds and clocks differ a little; a request just before the end would be refused again
+const limitEndMargin = 1000;
+// Request weight that Binance accepts from one address per minute
+const binanceRequestLimit = { spot: 6000, contract: 2400 };
+
+// The clock of the exchange decides when a limit ends
+const exchangeTime = (headers: ResponseHeaders): number => Date.parse(headers.Date || '') || Date.now();
+
+// Binance starts counting anew with every full minute
+export const untilNextMinuteMs = (headers: ResponseHeaders = {}): number =>
+  minute - (exchangeTime(headers) % minute) + limitEndMargin;
+
+// Share of the limit that this address has used in the current minute, including the requests of other programs
+export const usedRequestLimit = (contract: boolean, headers: ResponseHeaders = {}): number =>
+  Number(headers['X-Mbx-Used-Weight-1m'] || 0) / binanceRequestLimit[contract ? 'contract' : 'spot'];
+
+// Time until requests are accepted again after a rate limit error, which came with these headers
+export const rateLimitDelayMs = (error: unknown, headers: ResponseHeaders = {}): number => {
+  const message = String((error as { message?: string } | null)?.message);
+  const [, banEnd] = /banned until (\d+)/.exec(message) || [];
+  const stated = banEnd ? Number(banEnd) - exchangeTime(headers) : Number(headers['Retry-After']) * 1000;
+  if (stated > 0) return Math.min(stated, longestWait) + limitEndMargin;
+  // The error code of Binance for too many requests
+  if (message.includes('"code":-1003')) return untilNextMinuteMs(headers);
+  // Others do not tell when their limit ends; the random part keeps their streams from asking again all at once
+  return Math.round(minute * (1 + Math.random() / 4));
+};
+
 // A way to reach the exchange; streams move to the next one when they keep failing
 export type ConnectionRoute = { name: string; publicHosts: boolean; proxied: boolean };
 

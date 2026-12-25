@@ -6,6 +6,7 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmdirSync, unlinkSy
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { TradeBackfill } from '../exchange/trade_backfill';
+import { logger } from '../logger';
 
 const trades = (from: number, to: number) =>
   Array.from({ length: to - from + 1 }, (_, index) => ({ id: String(from + index), timestamp: from + index } as never));
@@ -68,20 +69,47 @@ describe('TradeBackfill', () => {
     await expect(run(new TradeBackfill('binance', directory), [recovered])).resolves.toEqual([13, 14]);
   });
 
-  it('waits out a rate limit instead of giving up the gap', async () => {
+  it('continues with the next full minute after a rate limit, however often it happens', async () => {
     const backfill = new TradeBackfill('binance', directory);
-    await backfill.add('BTC/USDT', { fromId: 11, toId: 12 });
+    await backfill.add('BTC/USDT:USDT', { fromId: 11, toId: 12 });
     const requests: number[] = [];
     const client = {
       fetchTrades: jest.fn(async () => {
         requests.push(now);
-        if (requests.length === 1) throw new ccxt.DDoSProtection('binance 429 Too Many Requests');
+        if (requests.length <= 12) throw new ccxt.DDoSProtection('binance 429 Too Many Requests {"code":-1003}');
         return trades(5, 20);
       }),
     };
-    await expect(run(backfill, [client])).resolves.toEqual([11, 12]);
-    expect(requests).toHaveLength(2);
-    expect(requests[1] - requests[0]).toBeGreaterThanOrEqual(60000);
+    await expect(run(backfill, [client], ['BTC/USDT:USDT'], 3600)).resolves.toEqual([11, 12]);
+    const minutes = requests.map((time) => Math.floor(time / 60000));
+    expect(minutes).toEqual(Array.from({ length: 13 }, (_, index) => minutes[0] + index));
+    requests.slice(1).forEach((time) => expect(time % 60000).toBeLessThan(3000));
+  });
+
+  it.each([
+    ['BTC/USDT:USDT', 1200],
+    ['BTC/USDT', 3000],
+  ])('leaves half of the request limit for %s to other requests', async (symbol, half) => {
+    const backfill = new TradeBackfill('binance', directory);
+    await backfill.add(symbol, { fromId: 1, toId: 6000 });
+    const used = new Map<number, number>();
+    const client = {
+      apiKey: 'key',
+      last_response_headers: {},
+      fetchTrades: jest.fn(async (_symbol, _since, _limit, { fromId }) => {
+        const minute = Math.floor(now / 60000);
+        // Other programs have used most of the half when the minute begins
+        used.set(minute, (used.get(minute) || half - 100) + 20);
+        client.last_response_headers = { 'X-Mbx-Used-Weight-1m': String(used.get(minute)) };
+        return fromId ? trades(Number(fromId), Number(fromId) + 499) : trades(90001, 91000);
+      }),
+    };
+    const emitted = await run(backfill, [client], [symbol], 600);
+    expect(emitted).toEqual(Array.from({ length: 6000 }, (_, index) => index + 1));
+    // In every minute the most recent trades and four pages fit into the half
+    expect([...used.values()]).toEqual([half, half, half]);
+    expect([...used.keys()].map((minute, _index, all) => minute - all[0])).toEqual([0, 1, 2]);
+    expect(logger.info).toHaveBeenLastCalledWith(`binance trade gap for ${symbol} finished up to ID 6000`);
   });
 
   it('requests at most one page per second', async () => {
