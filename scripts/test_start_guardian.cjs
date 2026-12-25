@@ -46,6 +46,31 @@ function Get-CimInstance {
   return { dir, env, fixture };
 }
 
+async function freePort() {
+  const reserved = net.createServer().listen(0, '127.0.0.1');
+  await once(reserved, 'listening');
+  const { port } = reserved.address();
+  await new Promise(resolve => reserved.close(resolve));
+  return port;
+}
+
+// Runs PowerShell code that can use and replace the functions of the guardian.
+function runGuardian({ dir, env, fixture }, code) {
+  fixture('case.ps1', `$ErrorActionPreference = 'Stop'
+. "$PSScriptRoot\\scripts\\local-services.ps1"
+. "$PSScriptRoot\\scripts\\service-guardian.ps1"
+${code}`);
+  // A service it starts would keep a pipe open.
+  const output = fs.openSync(path.join(dir, 'case.txt'), 'w');
+  const result = spawnSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(dir, 'case.ps1')], {
+    env, timeout: 90000, stdio: ['ignore', output, output],
+  });
+  fs.closeSync(output);
+  const text = fs.readFileSync(path.join(dir, 'case.txt'), 'utf8').trim();
+  assert.equal(result.status, 0, text);
+  return text.split(/\r?\n/);
+}
+
 function runLauncher(t, { precheck = false, docker = false, running = false } = {}) {
   const { dir, env } = createProject(t);
   Object.assign(env, { PRECHECK_ONLY: precheck ? '1' : '0', USE_DOCKER_QUESTDB: docker ? '1' : '0', TEST_RUNNING: running ? '1' : '0' });
@@ -174,11 +199,7 @@ Save-QuestDBDataDirectory $Port 3>&1 | ForEach-Object { "warning: $_" }
 });
 
 test('a dead service is relaunched with its own command while its dependent role waits', { skip: process.platform !== 'win32' }, async t => {
-  const reserved = net.createServer().listen(0, '127.0.0.1');
-  await new Promise(resolve => reserved.once('listening', resolve));
-  const { port } = reserved.address();
-  await new Promise(resolve => reserved.close(resolve));
-
+  const port = await freePort();
   const { dir, env, fixture } = createProject(t, port);
   const read = file => fs.readFileSync(path.join(dir, file), 'utf8');
   const starts = () => read('mysqld.jsonl').trim().split('\n').map(line => JSON.parse(line));
@@ -289,4 +310,183 @@ $delays = foreach ($check in 1..8) {
 $delays -join ','`);
   const result = spawnSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(dir, 'retry.ps1')], { encoding: 'utf8', timeout: 60000 });
   assert.equal(result.stdout.trim(), '5,10,20,40,60,60,60,60', result.stderr);
+});
+
+test('a QuestDB that stops answering is restarted although its port stays open', { skip: process.platform !== 'win32' }, async t => {
+  const port = await freePort();
+  const project = createProject(t);
+  const { dir, fixture } = project;
+  const read = file => fs.readFileSync(path.join(dir, file), 'utf8');
+  const starts = () => read('starts.jsonl').trim().split('\n').map(line => JSON.parse(line));
+
+  fs.copyFileSync(process.execPath, path.join(dir, 'questdb.exe'));
+  // The first instance falls silent after five errors, which are answers too. The second one keeps answering.
+  fixture('fake questdb.js', `const fs = require('node:fs');
+    const restarted = fs.existsSync('starts.jsonl');
+    fs.appendFileSync('starts.jsonl', JSON.stringify({ pid: process.pid, args: process.argv.slice(2) }) + '\\n');
+    let requests = 0;
+    require('node:http').createServer((request, response) => {
+      requests += 1;
+      if (!restarted) fs.writeFileSync('requests.txt', String(requests));
+      if (restarted || requests <= 5) { response.statusCode = 500; response.end('error'); }
+    }).listen(${port}, '127.0.0.1');`);
+
+  let output;
+  try {
+    output = runGuardian(project, `
+function Write-GuardianLog { param($Message) "$Message" }
+function Get-ServiceRestartDelay { 0 }
+$RequestInterval = 0.2; $RequestTimeout = 1; $HungAfter = 3
+Start-Process "$PSScriptRoot\\questdb.exe" -ArgumentList '"fake questdb.js" -d "C:\\market data"' -WorkingDirectory $PSScriptRoot -WindowStyle Hidden
+if (-not (Wait-LocalPort ${port} 20)) { throw 'the fake QuestDB did not start' }
+$service = New-GuardedService questdb ${port}
+$first = $service.Instance.ProcessId
+$roundsWhileWaiting = 0
+$end = [DateTime]::UtcNow.AddSeconds(60)
+do {
+  Update-GuardedServices @($service)
+  if ($service.Request -and -not $service.Request.IsCompleted) { $roundsWhileWaiting += 1 }
+  Start-Sleep -Milliseconds 50
+  $recovered = @(Get-Content "$PSScriptRoot\\starts.jsonl").Count -eq 2 -and -not $service.DownSince -and -not $service.HungRestarts
+} until ($recovered -or [DateTime]::UtcNow -gt $end)
+"recovered=$recovered waited=$($roundsWhileWaiting -gt 10) replaced=$(-not (Get-Process -Id $first -ErrorAction SilentlyContinue))"`);
+  } finally {
+    starts().forEach(({ pid }) => { try { process.kill(pid); } catch { /* already gone */ } });
+  }
+
+  assert.equal(output.pop(), 'recovered=True waited=True replaced=True');
+  const [first, second] = starts();
+  assert.deepEqual(second.args, first.args);
+  assert.equal(read('requests.txt'), '8');
+  assert.match(output.join('\n'), /\[HUNG\] service=questdb port=\d+ unanswered=3\n[\s\S]*\[DOWN\][\s\S]*\[START\][\s\S]*\[UP\]/);
+});
+
+test('a hung service is stopped ever more rarely until it answers, and only if it can be started again', { skip: process.platform !== 'win32' }, t => {
+  const output = runGuardian(createProject(t), `
+$commands = @(); $log = @(); $code = 0
+function sc.exe { $script:commands += "$args"; $global:LASTEXITCODE = $script:code }
+function Write-GuardianLog { param($Message) $script:log += $Message }
+function Get-ServiceInstance { $script:instance }
+function Send-HealthRequest { $script:requests += 1; $script:reply }
+function Get-RequestsUntilHung {
+  $script:requests = 0
+  $restarts = $service.HungRestarts
+  while ($service.HungRestarts -eq $restarts) { Update-GuardedService $service @(1) 3>$null }
+  $script:requests
+}
+$RequestInterval = 0
+$silence = [Threading.Tasks.Task]::FromCanceled([Threading.CancellationToken]::new($true))
+$answer = [Threading.Tasks.Task]::FromResult([IO.MemoryStream]::new())
+$instance = @{ ProcessId = $PID; WindowsService = 'QuestDB'; Executable = $null }
+$service = @{ Name = 'questdb'; Port = 1; Instance = $instance; HealthUrl = 'any'; Unanswered = 0; HungRestarts = 0 }
+
+$reply = $silence
+@(foreach ($restart in 1..7) { Get-RequestsUntilHung }) -join ','
+$reply = $answer
+foreach ($round in 1..3) { Update-GuardedService $service @(1) }
+$reply = $silence
+Get-RequestsUntilHung
+"$($commands.Count) x $($commands | Select-Object -Unique)"
+
+$code = 5
+[void](Get-RequestsUntilHung)
+$log[-1]
+# Stopping this process would end the test
+$instance = @{ ProcessId = $PID; WindowsService = $null; Executable = $null }
+[void](Get-RequestsUntilHung)
+$log[-1]
+"$($commands.Count) commands"`);
+  assert.deepEqual(output, [
+    '12,24,48,96,192,240,240',
+    '12',
+    '8 x stop QuestDB',
+    '[FAIL] service=questdb port=1 this account may not stop Windows service QuestDB. Allow it once by running scripts\\setup-recorder-host.ps1 -ServiceRightsOnly as Administrator',
+    '[FAIL] service=questdb port=1 its start command is unknown; restart it manually',
+    '9 commands',
+  ]);
+});
+
+test('an account gets no more than the right to restart a service, and is told while it lacks it', { skip: process.platform !== 'win32' }, t => {
+  const output = runGuardian(createProject(t), `
+function sc.exe {
+  $global:LASTEXITCODE = 0
+  if ($args[0] -eq 'sdshow') { ''; $script:sddl } else { $script:sddl = $args[2] }
+}
+function Get-ServiceInstance { @{ ProcessId = 1; WindowsService = 'QuestDB' } }
+function Get-Warnings { @(New-GuardedService questdb 1 3>&1 6>$null | Where-Object { $_ -is [Management.Automation.WarningRecord] }) }
+$user = [Security.Principal.WindowsIdentity]::GetCurrent().User
+$sddl = 'D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;RP;;;WD)S:(AU;FA;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;WD)'
+"$(Test-ServiceRestartRight QuestDB $user) $(Get-Warnings)"
+Add-ServiceRestartRight QuestDB $user
+$sddl.Replace($user.Value, 'USER')
+"$(Test-ServiceRestartRight QuestDB $user) $((Get-Warnings).Count)"
+Test-ServiceRestartRight QuestDB ([Security.Principal.SecurityIdentifier]'S-1-5-21-1-2-3-1001')`);
+  assert.match(output.shift(), /^False \[supervisor\] this account may not restart Windows service QuestDB, .*-ServiceRightsOnly as Administrator$/);
+  assert.deepEqual(output, [
+    'D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;RP;;;WD)(A;;LCRPWP;;;USER)S:(AU;FA;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;WD)',
+    'True 0',
+    'False',
+  ]);
+});
+
+test('recording starts while QuestDB is hung, and a stopped QuestDB service is started', { skip: process.platform !== 'win32' }, async t => {
+  const [mysqlPort, redisPort, questdbPort, sqlPort] = [await freePort(), await freePort(), await freePort(), await freePort()];
+  const project = createProject(t);
+  const { dir, env, fixture } = project;
+  const settings = { MYSQL_PORT: mysqlPort, REDIS_PORT: redisPort, QUESTDB_PROTOCOL: 'http', QUESTDB_PORT: questdbPort, QUESTDB_SQL_PORT: sqlPort };
+  fixture('.env', Object.entries(settings).map(([name, value]) => `${name}=${value}\n`).join(''));
+  fs.copyFileSync(path.join(__dirname, '..', 'start-local-services.ps1'), path.join(dir, 'start-local-services.ps1'));
+  const programs = { mysql: 'services\\mysql\\bin', questdb: 'services\\questdb\\bin', redis: 'services\\redis\\Redis-8.10.3-Windows-x64-cygwin' };
+  for (const folder of Object.values(programs)) fs.mkdirSync(path.join(dir, folder), { recursive: true });
+  for (const file of ['mysql\\bin\\mysqld.exe', 'questdb\\bin\\java.exe', 'redis\\Redis-8.10.3-Windows-x64-cygwin\\redis-server.exe']) fixture(path.join('services', file), '');
+  const questdbExe = path.join(dir, programs.questdb, 'questdb.exe');
+  fs.copyFileSync(process.execPath, questdbExe);
+  fixture('fake questdb.js', `for (const port of [${questdbPort}, ${sqlPort}]) {
+      require('node:http').createServer((request, response) => {
+        if (process.argv[2] === 'healthy') response.setHeader('Content-Type', 'application/json').end('{"query":"select 1","dataset":[[1]]}');
+      }).listen(port, '127.0.0.1');
+    }`);
+  // MySQL and Redis are healthy: their ports are open and their clients report what the start expects.
+  for (const port of [mysqlPort, redisPort]) {
+    await once(net.createServer(socket => socket.destroy()).listen(port, '127.0.0.1').unref(), 'listening');
+  }
+  runGuardian(project, `Add-Type -OutputType ConsoleApplication -OutputAssembly "$PSScriptRoot\\client.exe" -TypeDefinition @'
+public static class Client {
+  public static void Main(string[] args) { System.Console.WriteLine(System.Array.IndexOf(args, "PING") >= 0 ? "PONG" : "1"); }
+}
+'@`);
+  fs.copyFileSync(path.join(dir, 'client.exe'), path.join(dir, programs.mysql, 'mysql.exe'));
+  fs.copyFileSync(path.join(dir, 'client.exe'), path.join(dir, programs.redis, 'redis-cli.exe'));
+
+  const start = precheck => {
+    const result = spawnSync(process.env.ComSpec, ['/d', '/c', '.\\start.bat'], {
+      cwd: dir, env: { ...env, PRECHECK_ONLY: precheck ? '1' : '0' }, encoding: 'utf8', timeout: 90000, input: '',
+    });
+    return { status: result.status, output: result.stdout + result.stderr };
+  };
+  const questdb = spawn(questdbExe, ['fake questdb.js', 'hung', '-d', 'C:\\market'], { cwd: dir, stdio: 'ignore' });
+  try {
+    const reported = start(true);
+    assert.equal(reported.status, 1, reported.output);
+    assert.match(reported.output, /SQL health check failed/);
+    const started = start(false);
+    assert.equal(started.status, 0, started.output);
+    assert.match(started.output, /does not answer\. Recording starts anyway[\s\S]*guarding questdb/);
+    for (const role of ['producer', 'trades', 'orderbook', 'monitor']) assert.ok(fs.existsSync(path.join(dir, `${role}.txt`)), role);
+  } finally {
+    questdb.kill();
+    await once(questdb, 'exit');
+  }
+
+  env.QUESTDB_DATA_DIR = path.join(dir, 'data');
+  const output = runGuardian(project, `
+function Get-Service { param($Name) [pscustomobject]@{ Name = $Name } }
+function sc.exe {
+  $global:LASTEXITCODE = 0
+  $global:started = Start-Process '${questdbExe}' -ArgumentList '"fake questdb.js" healthy -d C:\\market' -WorkingDirectory $PSScriptRoot -WindowStyle Hidden -PassThru
+  Write-Host "sc.exe $args"
+}
+try { & "$PSScriptRoot\\start-local-services.ps1" -ScriptRoot $PSScriptRoot 3>$null }
+finally { Stop-Process -Id $started.Id -Force }`).join('\n');
+  assert.match(output, /sc\.exe start QuestDB[\s\S]*SQL health check passed/);
 });

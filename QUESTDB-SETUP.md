@@ -20,19 +20,30 @@
 **服务守护规则**
 
 - 守护循环持续检查 `.env` 中 MySQL、Redis、QuestDB 的端口。端口不再监听时，5 秒后用原来的启动命令（或原来的 Windows 服务）拉起同一个实例；仍未恢复则按 10、20、40、60 秒的间隔一直重试，不会因此停掉采集。
+- QuestDB 可能卡住：端口还开着，却不再回应任何请求。守护循环每 15 秒向它发一个小查询，连续 12 次（约 3 分钟）没有回应就重启它。重启后仍没有回应时，等待时间逐次加倍，最长 1 小时，避免反复打断较慢的启动。MySQL 和 Redis 卡住时不会被重启。
+- QuestDB 停止或卡住时采集照常进行，数据留在 Redis 中，恢复后补写。如果启动时 QuestDB 已经卡住，`start.bat` 也会先开始采集，再由守护循环重启它。
 - 四个 Node 进程中的任何一个退出，5 秒后重启；连续 10 次启动后很快又退出，改为每 5 分钟重试一次。其他进程不受影响。
 - 服务宕机期间退出的 Node 进程不计入这 10 次。`producer` 等 MySQL 恢复后再重启，两个写入进程等 Redis 恢复后再重启。
-- 以 Windows 服务运行的实例（例如 `MySQL84` 或 `QuestDB`）需要以管理员身份运行 `start.bat` 才能拉起，否则只告警并等待它恢复。
+- 以 Windows 服务运行的实例（例如 `MySQL84` 或 `QuestDB`），当前账号有权启动和停止它时才能重启，否则只告警并等待它恢复。授权方法见下面的“允许重启数据库服务”。
 - 无法确定启动命令的实例同样只告警并等待，包括 Docker 容器（由 Docker 的 `restart: unless-stopped` 负责），以及启动时没有用绝对路径指定 `-d` 数据目录的 QuestDB。
-- 进程卡死但端口仍在监听时不会被重启。
 - 停止采集程序不会停止这三个服务。维护数据库前要先停止采集程序，否则停掉的服务会被重新拉起。
-- 过程记录在 `logs\guardian-日期.log`，标记为 `[DOWN]`、`[START]`、`[WAIT]`、`[FAIL]`、`[UP]`。
+- 过程记录在 `logs\guardian-日期.log`，标记为 `[DOWN]`、`[HUNG]`（卡住）、`[START]`、`[WAIT]`、`[FAIL]`、`[UP]`。
 
 在项目目录运行以下命令可只编译并启动、检查依赖服务。
 
 ```cmd
 cmd /d /c "set PRECHECK_ONLY=1&& call start.bat"
 ```
+
+**允许重启数据库服务**
+
+数据库以 Windows 服务运行时，不是以管理员身份打开的 `start.bat` 默认不能重启它。用平时运行 `start.bat` 的账号，以管理员身份打开 PowerShell，进入项目目录运行一次（数据库要正在运行）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\setup-recorder-host.ps1 -ServiceRightsOnly
+```
+
+它只允许这个账号启动和停止这几个数据库服务，不能修改服务，也不改动其他设置。之后照常双击 `start.bat`。重新安装服务后要再运行一次。
 
 **开机自启和自动对时**
 
@@ -42,7 +53,7 @@ cmd /d /c "set PRECHECK_ONLY=1&& call start.bat"
 powershell -ExecutionPolicy Bypass -File .\scripts\setup-recorder-host.ps1
 ```
 
-它会打开 Windows 自动对时，并创建开机任务 `DataSynchronizer`：电脑启动后不用登录就开始采集，没有窗口，用 [stop.bat](./stop.bat) 停止。加 `-WhatIf` 只显示会改什么，加 `-Remove` 删除开机任务。
+它会完成上面的授权，打开 Windows 自动对时，并创建开机任务 `DataSynchronizer`：电脑启动后不用登录就开始采集，没有窗口，用 [stop.bat](./stop.bat) 停止。加 `-WhatIf` 只显示会改什么，加 `-Remove` 删除开机任务。
 
 QuestDB 没有运行时，`start.bat` 打开它上次使用的数据目录，避免重启后把数据写到另一个库里。目录记录在 `D:\DataSynchronizer\run\questdb-data.txt`，每次启动时更新。要换目录，在 `.env` 中设置 `QUESTDB_DATA_DIR`。
 

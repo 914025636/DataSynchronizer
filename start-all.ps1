@@ -164,7 +164,7 @@ try {
         if ($FromBatch -and $env:USE_DOCKER_QUESTDB -eq '1') {
             & "$projectDirectory\start-questdb-docker.ps1"
         } else {
-            & "$projectDirectory\start-local-services.ps1" -ScriptRoot $projectDirectory
+            & "$projectDirectory\start-local-services.ps1" -ScriptRoot $projectDirectory -Guarded:(-not $precheckOnly)
         }
 
         if (-not $precheckOnly) {

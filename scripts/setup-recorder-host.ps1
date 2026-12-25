@@ -3,17 +3,22 @@
 Prepares the computer that records market data. Run it once as Administrator.
 
 .DESCRIPTION
+- Allows this account to start and stop the databases that run as Windows services, but not to change them. Then
+  start.bat can restart them without Administrator rights.
 - Keeps the clock synchronized over the internet.
 - Starts the recorder together with Windows, before anyone logs in. It then has no window: the files in logs show
   what it does, and stop.bat stops it.
 
 Add -WhatIf to see the changes without making them.
 
+.PARAMETER ServiceRightsOnly
+Only allows this account to start and stop the databases. The clock and the startup task stay as they are.
+
 .PARAMETER Remove
-Deletes the startup task again. The clock stays synchronized.
+Deletes the startup task again. The clock stays synchronized, and the account may still restart the databases.
 #>
 [CmdletBinding(SupportsShouldProcess)]
-param([switch]$Remove)
+param([switch]$ServiceRightsOnly, [switch]$Remove)
 
 $ErrorActionPreference = 'Stop'
 $taskName = 'DataSynchronizer'
@@ -33,6 +38,33 @@ if ($Remove) {
     }
     return
 }
+
+. (Join-Path $PSScriptRoot 'local-services.ps1')
+. (Join-Path $PSScriptRoot 'service-guardian.ps1')
+$ports = Get-LocalServicePorts
+# Finding the services changes nothing, but -WhatIf would list the aliases of every module that this loads
+$whatIf = $WhatIfPreference
+$WhatIfPreference = $false
+$services = foreach ($name in $ports.Keys) {
+    $instance = Get-ServiceInstance $name $ports[$name]
+    # A database that runs without a Windows service belongs to the account that started it, which may restart it anyway
+    if ($instance) { $instance.WindowsService }
+    # start-local-services.ps1 chose this name, so it is known even while the service is stopped
+    elseif ($name -eq 'questdb' -and (Get-Service QuestDB -ErrorAction SilentlyContinue)) { 'QuestDB' }
+    else { Write-Warning "[setup] $name is not running, so its Windows service is unknown. Start it and run this script again" }
+}
+$WhatIfPreference = $whatIf
+foreach ($service in $services | Where-Object { $_ }) {
+    if (Test-ServiceRestartRight $service $identity.User) {
+        Write-Host "[setup] $($identity.Name) may start and stop Windows service $service already"
+    }
+    elseif ($PSCmdlet.ShouldProcess("Windows service $service", "Allow $($identity.Name) to start and stop it")) {
+        Add-ServiceRestartRight $service $identity.User
+        if (-not (Test-ServiceRestartRight $service $identity.User)) { throw "Windows did not keep the new right for service $service" }
+        Write-Host "[setup] $($identity.Name) may start and stop Windows service $service from now on"
+    }
+}
+if ($ServiceRightsOnly) { return }
 
 if ($PSCmdlet.ShouldProcess("Windows time service ($($timeServers -join ', '))", 'Synchronize the clock')) {
     Set-Service -Name w32time -StartupType Automatic

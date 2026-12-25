@@ -2,12 +2,15 @@
 param(
     [string]$QuestDBDataDir = '',
     [int]$ServiceTimeoutSeconds = 90,
-    [string]$ScriptRoot
+    [string]$ScriptRoot,
+    # The caller goes on to guard the services, so it can start while QuestDB is hung
+    [switch]$Guarded
 )
 
 $root = if ($ScriptRoot) { $ScriptRoot } elseif ($PSScriptRoot) { $PSScriptRoot } elseif ($MyInvocation.MyCommand.Path) { Split-Path $MyInvocation.MyCommand.Path -Parent } else { 'D:\Git\DataSynchronizer' }
 Write-Host "[DEBUG local-services] root=$root"
 . (Join-Path $root 'scripts\local-services.ps1')
+. (Join-Path $root 'scripts\service-guardian.ps1')
 Write-Host "[DEBUG local-services] dot-source done"
 Set-LocalEnvironment
 Write-Host "[DEBUG local-services] set-local-env done"
@@ -86,12 +89,20 @@ if ($portIsBusy -and (Test-LocalPort $httpPort)) {
         $questSqlHealthy = $false
     }
 }
-if ($portIsBusy -and -not $questSqlHealthy) {
+# The supervisor restarts a hung QuestDB, and recording can start before that because it does not need QuestDB.
+# Any other program on the port still has to be reported
+$questIsHung = $false
+if ($Guarded -and -not $questSqlHealthy) {
+    $questInstance = Get-ServiceInstance 'questdb' $httpPort
+    $questIsHung = [bool]($questInstance -and ($questInstance.WindowsService -or $questInstance.Executable))
+}
+Write-Host "[DEBUG local-services] questIsHung=$questIsHung"
+if ($portIsBusy -and -not $questSqlHealthy -and -not $questIsHung) {
     throw "QuestDB ports are occupied but SQL health check failed; refusing to start another instance. Check the existing server on 127.0.0.1:$httpPort."
 }
-$reuseHealthyQuest = $portIsBusy -and $questSqlHealthy
-Write-Host "[DEBUG local-services] reuseHealthyQuest=$reuseHealthyQuest"
-if ($reuseHealthyQuest) {
+$reuseQuest = $questSqlHealthy -or $questIsHung
+Write-Host "[DEBUG local-services] reuseQuest=$reuseQuest"
+if ($reuseQuest) {
     $questData = $null
 } elseif ($QuestDBDataDir) {
     $questData = $QuestDBDataDir
@@ -121,13 +132,13 @@ if ($reuseHealthyQuest) {
         if ($LASTEXITCODE -ge 8) { throw "QuestDB data copy failed (robocopy exit $LASTEXITCODE); the original data is unchanged: $repoData" }
     }
 }
-if (-not $reuseHealthyQuest) {
+if (-not $reuseQuest) {
     $questData = [IO.Path]::GetFullPath($questData)
     New-Item -ItemType Directory -Force -Path $questData | Out-Null
 }
-if (-not $reuseHealthyQuest -and (Test-Path (Join-Path $questData 'db\.data_id')) -and -not (Test-LocalPort $pgPort)) {
+if (-not $reuseQuest -and (Test-Path (Join-Path $questData 'db\.data_id')) -and -not (Test-LocalPort $pgPort)) {
     Write-Host "Using existing QuestDB data: $questData"
-} elseif (-not $reuseHealthyQuest -and -not (Test-Path (Join-Path $questData 'db\.data_id'))) {
+} elseif (-not $reuseQuest -and -not (Test-Path (Join-Path $questData 'db\.data_id'))) {
     $canonicalNewData = [IO.Path]::GetFullPath((Join-Path $data 'questdb'))
     if ($questData -eq $canonicalNewData -and (Test-Path (Join-Path $root 'qdbroot\conf\server.conf'))) {
         $targetQuestConfig = Join-Path $questData 'conf\server.conf'
@@ -142,7 +153,7 @@ if (-not $reuseHealthyQuest -and (Test-Path (Join-Path $questData 'db\.data_id')
 }
 
 $questConfigSource = Join-Path $root 'qdbroot\conf\server.conf'
-if (-not $reuseHealthyQuest) {
+if (-not $reuseQuest) {
     $questConfigTarget = Join-Path $questData 'conf\server.conf'
     if ((Test-Path $questConfigSource) -and (Test-Path (Join-Path $questData 'db\.data_id'))) {
         Write-Host "Keeping existing QuestDB data and config unchanged: $questData"
@@ -323,7 +334,11 @@ if ((& $redisCli @redisCliArgs CONFIG GET appendonly 2>&1) -contains 'no') {
     }
 }
 
-if ($reuseHealthyQuest) {
+if ($questIsHung) {
+    Write-Warning "[QuestDB] 127.0.0.1:$httpPort is open but does not answer. Recording starts anyway and keeps its data in Redis; the supervisor restarts QuestDB if it stays like this"
+    return
+}
+if ($reuseQuest) {
     Write-Host "[QuestDB] reusing healthy existing instance on 127.0.0.1:$httpPort; data directory left untouched"
 } elseif ($questProcess) {
     Write-Host "[QuestDB] already running (PID $($questProcess.ProcessId)) with data directory $questData"
@@ -335,8 +350,8 @@ if ($reuseHealthyQuest) {
         $installResult = & $questExe install -d $questData -j $questJava 2>&1 | Out-String
         if ($LASTEXITCODE -ne 0) { throw "QuestDB service install failed: $installResult" }
     }
-    $startResult = & $questExe start -d $questData -j $questJava 2>&1 | Out-String
-    if ($LASTEXITCODE -ne 0) { throw "QuestDB service start failed: $startResult" }
+    # questdb.exe start always asks for Administrator rights, even if this account may start the service
+    Start-GuardedService @{ Name = 'questdb'; Instance = @{ WindowsService = 'QuestDB' } } | Out-Null
     Save-LocalProcessManifest 'questdb' 0 $questExe $httpPort
 }
 foreach ($port in (@($httpPort, $ilpPort, $pgPort) | Select-Object -Unique)) {

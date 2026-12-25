@@ -12,9 +12,11 @@ event times in QuestDB.
 
 When a database port stops listening, the supervisor relaunches the same instance
 with its original command or Windows service and keeps retrying without stopping
-the collectors. Restarting a Windows service needs an elevated start.bat. A Node
-process that ends is restarted after five seconds, and every five minutes once it
-has failed ten times in a row; the others keep running. The full rules are in
+the collectors. It also restarts a QuestDB that has left every request unanswered for
+three minutes although its port is still open. Restarting a Windows service needs a
+right that scripts\setup-recorder-host.ps1 grants once. A Node process that ends is
+restarted after five seconds, and every five minutes once it has failed ten times in a
+row; the others keep running. The full rules are in
 [QUESTDB-SETUP.md](../QUESTDB-SETUP.md), together with unattended startup, clock
 synchronization, alerts and log files.
 

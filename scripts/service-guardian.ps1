@@ -4,6 +4,17 @@
 
 $script:ServicePrograms = @{ mysql = 'mysqld.exe'; redis = 'redis-server.exe'; questdb = 'questdb.exe' }
 
+# QuestDB can stop answering while its ports stay open, so it is also sent a request every 15 seconds. The writers
+# give up after 10 seconds too. After 12 requests in a row without an answer, three minutes, it counts as hung.
+# Requests are counted instead of time, because a computer that slept or a clock that was set proves nothing.
+$script:RequestInterval = 15
+$script:RequestTimeout = 10
+$script:HungAfter = 12
+
+# To query, start and stop a Windows service, but not to change which program it runs.
+$script:RestartRights = 0x4 -bor 0x10 -bor 0x20
+$script:RestartRightsHint = 'Allow it once by running scripts\setup-recorder-host.ps1 -ServiceRightsOnly as Administrator'
+
 function Get-ListeningPorts {
     # Reads the listener table instead of connecting, so polling leaves no aborted connections in MySQL.
     foreach ($endpoint in [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()) {
@@ -65,6 +76,42 @@ function Test-InstanceRunning {
     return [bool]($process -and $process.CreationDate -eq $Instance.CreatedAt)
 }
 
+function Get-ServiceSecurity {
+    param([string]$WindowsService)
+
+    $sddl = -join (& sc.exe sdshow $WindowsService)
+    if ($LASTEXITCODE -ne 0) { throw "sc.exe could not read who may control Windows service $WindowsService (code $LASTEXITCODE)" }
+    return [Security.AccessControl.RawSecurityDescriptor]::new($sddl.Trim())
+}
+
+function Test-ServiceRestartRight {
+    param([string]$WindowsService, [Security.Principal.SecurityIdentifier[]]$Accounts)
+
+    $granted = 0
+    foreach ($entry in (Get-ServiceSecurity $WindowsService).DiscretionaryAcl) {
+        if ($entry.AceType -eq 'AccessAllowed' -and $entry.SecurityIdentifier -in $Accounts) { $granted = $granted -bor $entry.AccessMask }
+    }
+    return ($granted -band $script:RestartRights) -eq $script:RestartRights
+}
+
+function Add-ServiceRestartRight {
+    param([string]$WindowsService, [Security.Principal.SecurityIdentifier]$Account)
+
+    $security = Get-ServiceSecurity $WindowsService
+    $entry = [Security.AccessControl.CommonAce]::new('None', 'AccessAllowed', $script:RestartRights, $Account, $false, $null)
+    $security.DiscretionaryAcl.InsertAce($security.DiscretionaryAcl.Count, $entry)
+    & sc.exe sdset $WindowsService $security.GetSddlForm('All') | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "sc.exe could not change who may control Windows service $WindowsService (code $LASTEXITCODE)" }
+}
+
+function Invoke-ServiceControl {
+    param([string]$Command, [string]$WindowsService, [int[]]$Accepted)
+
+    & sc.exe $Command $WindowsService | Out-Null
+    if ($LASTEXITCODE -eq 5) { throw "this account may not $Command Windows service $WindowsService. $script:RestartRightsHint" }
+    if ($LASTEXITCODE -notin (@(0) + $Accepted)) { throw "sc.exe could not $Command Windows service $WindowsService (code $LASTEXITCODE)" }
+}
+
 function New-GuardedService {
     param([string]$Name, [int]$Port)
 
@@ -76,9 +123,11 @@ function New-GuardedService {
 
     if ($instance.WindowsService) {
         Write-Host "[supervisor] guarding $Name on port ${Port}: Windows service $($instance.WindowsService)"
-        $identity = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
-        if (-not $identity.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-            Write-Warning "[supervisor] restarting Windows service $($instance.WindowsService) needs Administrator rights; run start.bat as Administrator to guard $Name"
+        # Groups leaves out Administrators unless this window has their rights.
+        $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+        $mayRestart = try { Test-ServiceRestartRight $instance.WindowsService (@($identity.User) + @($identity.Groups)) } catch { $false }
+        if (-not $mayRestart) {
+            Write-Warning "[supervisor] this account may not restart Windows service $($instance.WindowsService), so the supervisor can only wait for $Name to return. $script:RestartRightsHint"
         }
     }
     elseif ($instance.Executable) {
@@ -88,9 +137,11 @@ function New-GuardedService {
         Write-Warning "[supervisor] $Name on port $Port is served by $($instance.ProcessName) (pid $($instance.ProcessId)), whose start command cannot be repeated safely; the supervisor will only wait for it to return"
     }
 
+    $healthUrl = if ($Name -eq 'questdb') { "http://127.0.0.1:$Port/exec?query=select%201" }
     return @{
         Name = $Name; Port = $Port; Instance = $instance; Process = $null; Attempts = 0
         UpSince = [DateTime]::UtcNow; DownSince = $null; NextStart = $null; WaitLoggedAt = $null
+        HealthUrl = $healthUrl; Request = $null; NextRequest = [DateTime]::UtcNow; Unanswered = 0; HungRestarts = 0
     }
 }
 
@@ -99,10 +150,8 @@ function Start-GuardedService {
 
     $instance = $Service.Instance
     if ($instance.WindowsService) {
-        & sc.exe start $instance.WindowsService | Out-Null
-        if ($LASTEXITCODE -eq 5) { throw "starting Windows service $($instance.WindowsService) needs Administrator rights" }
         # 1056: the service is already starting.
-        if ($LASTEXITCODE -notin @(0, 1056)) { throw "sc.exe could not start Windows service $($instance.WindowsService) (code $LASTEXITCODE)" }
+        Invoke-ServiceControl start $instance.WindowsService 1056
         return "windowsService=$($instance.WindowsService)"
     }
     if (-not $instance.Executable) { throw 'its start command is unknown; start it manually' }
@@ -126,6 +175,63 @@ function Start-GuardedService {
         Save-LocalProcessManifest $Service.Name $Service.Process.Id $instance.Executable $Service.Port
     }
     return "pid=$($Service.Process.Id)"
+}
+
+function Send-HealthRequest {
+    param([string]$Url)
+
+    if (-not $script:HealthClient) {
+        Add-Type -AssemblyName System.Net.Http
+        # A proxy would answer in place of a hung service.
+        $script:HealthClient = [Net.Http.HttpClient]::new([Net.Http.HttpClientHandler]@{ UseProxy = $false })
+        $script:HealthClient.Timeout = [TimeSpan]::FromSeconds($script:RequestTimeout)
+        # Every request connects anew, because an open connection does not show that others still can.
+        $script:HealthClient.DefaultRequestHeaders.ConnectionClose = $true
+    }
+    return $script:HealthClient.GetAsync($Url)
+}
+
+function Test-ServiceHung {
+    param([hashtable]$Service)
+
+    if (-not $Service.HealthUrl) { return $false }
+
+    # The supervisor never waits for an answer. It looks for it again in every later round.
+    if ($Service.Request) {
+        if (-not $Service.Request.IsCompleted) { return $false }
+        if ($Service.Request.Status -eq 'RanToCompletion') {
+            # Even an error message shows that it is alive.
+            $Service.Request.Result.Dispose()
+            $Service.Unanswered = 0
+            $Service.HungRestarts = 0
+        }
+        else { $Service.Unanswered += 1 }
+        $Service.Request = $null
+    }
+    elseif ([DateTime]::UtcNow -ge $Service.NextRequest) {
+        $Service.NextRequest = [DateTime]::UtcNow.AddSeconds($script:RequestInterval)
+        $Service.Request = Send-HealthRequest $Service.HealthUrl
+    }
+
+    # Some starts take long, and stopping them again and again would never let one finish. So every restart that
+    # brought no answer doubles the patience, from three minutes up to an hour.
+    return $Service.Unanswered -ge $script:HungAfter * [Math]::Min(20, [Math]::Pow(2, $Service.HungRestarts))
+}
+
+function Stop-HungService {
+    param([hashtable]$Service)
+
+    # Someone may have replaced the instance unnoticed, so find out again what serves the port.
+    $instance = Get-ServiceInstance $Service.Name $Service.Port
+    if (-not $instance) { return }
+    $Service.Instance = $instance
+
+    if ($instance.WindowsService) {
+        # 1061 and 1062: the service is already stopping or has stopped.
+        Invoke-ServiceControl stop $instance.WindowsService 1061, 1062
+    }
+    elseif ($instance.Executable) { Stop-Process -Id $instance.ProcessId -Force }
+    else { throw 'its start command is unknown; restart it manually' }
 }
 
 function Get-RoleRestartDelay {
@@ -164,11 +270,26 @@ function Update-GuardedService {
         elseif ($Service.Attempts -and ($now - $Service.UpSince).TotalSeconds -ge 60) {
             $Service.Attempts = 0
         }
+
+        if (Test-ServiceHung $Service) {
+            Write-GuardianLog "[HUNG] $label unanswered=$($Service.Unanswered)"
+            Write-Warning "[supervisor] service hung: $label left $($Service.Unanswered) requests in a row without an answer; restarting it"
+            $Service.Unanswered = 0
+            $Service.HungRestarts += 1
+            # Stopping it closes the port, and the rounds after that start it again.
+            try { Stop-HungService $Service }
+            catch {
+                Write-GuardianLog "[FAIL] $label $($_.Exception.Message)"
+                Write-Warning "[supervisor] could not stop ${label}: $($_.Exception.Message)"
+            }
+        }
         return
     }
 
     if (-not $Service.DownSince) {
         $delay = Get-ServiceRestartDelay $Service.Attempts
+        $Service.Request = $null
+        $Service.Unanswered = 0
         $Service.DownSince = $now
         $Service.NextStart = $now.AddSeconds($delay)
         Write-GuardianLog "[DOWN] $label"
