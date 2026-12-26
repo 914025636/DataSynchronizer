@@ -63,7 +63,7 @@ QuestDB 没有运行时，`start.bat` 打开它上次使用的数据目录，避
 
 - 某个交易对的成交或盘口没有新数据。
 - QuestDB 或 Redis 连不上，或者 QuestDB 暂停了写入。
-- 有数据被拒收，或者成交缺口超过 6 小时还没补上。
+- 有数据被拒收，或者成交缺口超过 6 小时还没补上。太旧、币安已不再提供的缺口只提醒一次。
 - 磁盘剩余不足 20 GB，或者电脑时钟与交易所相差超过 2 秒。
 
 开机任务连续 3 次没能启动采集程序时也会推送，并附上原因。
@@ -92,7 +92,7 @@ node build/replay_dead_letters.js
 
 **核对和补齐成交**
 
-采集程序会自动补齐 Binance 的成交缺口。要手动核对最近几分钟，运行：
+采集程序会自动补齐 Binance 的成交缺口。币安只提供最近一个月的合约成交，所以快过期的缺口先补。要手动核对最近几分钟，运行：
 
 ```powershell
 python scripts/check_and_backfill_questdb_trades.py --minutes 10 --exchange binance --symbol BTC/USDT --dry-run

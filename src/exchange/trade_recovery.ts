@@ -45,6 +45,9 @@ const toPage = (trades: ccxt.Trade[], lowerBound?: number): TradePage => {
 
 const covers = (page: TradePage, id: number): boolean => page.lowerBound <= id && id <= page.upperBound;
 
+// REST leaves out the non-market IDs of contract streams. The longest run of them in December 2026 was 9 IDs
+const maxNonMarketRun = 1000;
+
 // Retrying cannot fix missing credentials, unsupported endpoints or rejected parameters
 export const isPermanentError = (error: unknown): boolean =>
   error instanceof ccxt.AuthenticationError
@@ -75,6 +78,7 @@ export async function recoverBinanceTrades(
   const contract = symbol.includes(':');
   const prefix = contract ? 'fapiPublic' : 'public';
   const unresolved = (id: number): Error => new Error(`Binance trade gap unresolved: ${symbol} fromId=${id}`);
+  const notServed = (id: number): Error => new ccxt.ExchangeError(`Binance does not serve ${symbol} trade ${id}`);
   let { fromId, toId } = gap;
 
   // Returns the last ID that the page completes
@@ -99,7 +103,13 @@ export async function recoverBinanceTrades(
     const page = covers(latest, fromId)
       ? latest
       : toPage(await fetchHistoricalTrades(client, symbol, prefix, fromId), fromId);
-    if (page.upperBound < fromId) throw unresolved(fromId);
+    if (page.upperBound < fromId) throw notServed(fromId);
+    const first = Number(page.trades[0].id);
+    if (contract && first - fromId > maxNonMarketRun) {
+      // Only what is still served gets stored; the trades before it stay in the queue
+      if (first <= toId) await storePage(page, first);
+      throw notServed(fromId);
+    }
     fromId = (await storePage(page, fromId)) + 1;
   }
 }

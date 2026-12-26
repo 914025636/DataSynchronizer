@@ -10,15 +10,24 @@ import { isPermanentError, recoverBinanceTrades, TradeGap } from './trade_recove
 
 // One page of up to 1000 trades per second uses less than half of Binance's request limits
 const pageDelay = 1000;
-// A long gap is interrupted after this many pages to let newer ones go first
+// A long gap is interrupted after this many pages to let more urgent ones go first
 const pagesPerRound = 30;
 // An order book that loses its stream records nothing until it can be downloaded again, so the rest of the request
 // limit stays free for that. Other programs on this address use the same limit.
 const maxLimitShare = 0.5;
 const retryBaseDelay = 2 * 1000;
 const retryMaxDelay = 10 * 60 * 1000;
+const day = 24 * 60 * 60 * 1000;
+// Binance serves contract trades for one month and spot trades without a limit
+const contractHistory = 30 * day;
+// Filling about 40 million contract trades takes this long
+const expiryNotice = 10 * day;
 
 class RoundFinished extends Error {}
+
+// When the exchange stops serving a trade of the gap that was made at this time
+const expiresAt = ({ symbol, recordedAt }: QueuedGap, time = recordedAt): number =>
+  symbol.includes(':') ? time + contractHistory : Infinity;
 
 /**
  * Durable queue of missing trade ranges, and the loop that fills them in the background while live streams continue.
@@ -38,7 +47,8 @@ export class TradeBackfill {
     this.filename = join(directory, `${exchange}_pending.json`);
     this.queue = readStateFile<QueuedGap[]>(this.filename, Array.isArray) || [];
     this.importGapLog(join(directory, 'trade_gaps.jsonl'));
-    if (this.queue.length > 0) logger.warn(`${exchange} continues filling ${this.queue.length} trade gap(s)`);
+    const open = this.queue.filter((gap) => !gap.expired).length;
+    if (open > 0) logger.warn(`${exchange} continues filling ${open} trade gap(s)`);
   }
 
   // Resolves once the gap is on disk; only then may the live checkpoint move past it
@@ -58,9 +68,8 @@ export class TradeBackfill {
     let route = 0;
     let pausedUntil = 0;
     while (!isClosed()) {
-      const now = Date.now();
-      const gap = this.queue.find((item) => symbols.includes(item.symbol) && (this.retries.get(item)?.at || 0) <= now);
-      if (gap && pausedUntil <= now) {
+      const gap = this.nextGap(symbols);
+      if (gap && pausedUntil <= Date.now()) {
         let client: ccxt.Exchange | undefined;
         try {
           client = clients[route]();
@@ -69,24 +78,28 @@ export class TradeBackfill {
         } catch (error) {
           const range = `${this.exchange} trade gap for ${gap.symbol}, IDs ${gap.fromId}-${gap.toId}`;
           const failures = (this.retries.get(gap)?.failures || 0) + 1;
+          const { message } = error as Error;
+          // The exchange answered, so the request used the limit. Missing credentials say nothing about the trades
+          const refused = error instanceof ccxt.ExchangeError && !(error instanceof ccxt.AuthenticationError);
+          const expired = refused && expiresAt(gap, gap.toTimestamp) <= Date.now();
           route = (route + 1) % clients.length;
+          if (client && refused) pausedUntil = this.requestPause(client, gap.symbol);
           if (isRateLimitError(error)) {
             // Says nothing about the gap, so it does not count as a failed attempt
-            const { message } = error as Error;
             const pause = rateLimitDelayMs(error, client?.last_response_headers);
             pausedUntil = Date.now() + pause;
             logger.warn(`${range}: request limit reached, continues in ${Math.ceil(pause / 1000)}s: ${message}`);
-          } else if (isPermanentError(error)) {
+          } else if (expired || isPermanentError(error)) {
             this.retries.set(gap, { failures, at: Infinity });
-            logger.error(`${range} cannot be filled until the next start`, error);
-            // Only the monitor reads the reason, so failing to save it changes nothing
-            Object.assign(gap, { reason: (error as Error).message });
+            logger.error(`${range} cannot be filled ${expired ? 'any more' : 'until the next start'}`, error);
+            // If this is not saved, the gap is only requested once more after a restart
+            Object.assign(gap, { reason: message, expired });
             await this.save().catch(() => undefined);
           } else {
             const delay = Math.min(retryBaseDelay * 2 ** (failures - 1), retryMaxDelay);
             this.retries.set(gap, { failures, at: Date.now() + delay });
             // REST lags behind the stream, so the first attempts at a fresh gap often fail
-            if (failures < 3) logger.info(`${range}: attempt ${failures} failed: ${(error as Error).message}`);
+            if (failures < 3) logger.info(`${range}: attempt ${failures} failed: ${message}`);
             else logger.error(`${range}: attempt ${failures} failed`, error);
           }
         }
@@ -95,28 +108,47 @@ export class TradeBackfill {
     }
   }
 
+  // New gaps go first: recent data matters most, and hosts without history serve only the last trades. Then come the
+  // gaps that expire soon, the oldest first, and then the others, the newest first. Those that the exchange probably
+  // no longer serves wait until the end.
+  private nextGap(symbols: string[]): QueuedGap | undefined {
+    const now = Date.now();
+    const due = this.queue.filter(
+      (gap) => symbols.includes(gap.symbol) && !gap.expired && (this.retries.get(gap)?.at || 0) <= now,
+    );
+    const served = due.filter((gap) => expiresAt(gap, gap.toTimestamp) > now);
+    const [expiring] = served
+      .filter((gap) => expiresAt(gap, gap.fromTimestamp) < now + expiryNotice)
+      .sort((left, right) => expiresAt(left, left.fromTimestamp) - expiresAt(right, right.fromTimestamp));
+    return due.find((gap) => now - gap.recordedAt < day) || expiring || served[0] || due[0];
+  }
+
   // Returns the time before which no further request may be sent, or 0
+  private requestPause(client: ccxt.Exchange, symbol: string): number {
+    const contract = symbol.includes(':');
+    const headers = client.last_response_headers;
+    const share = usedRequestLimit(contract, headers);
+    if (share < maxLimitShare) return 0;
+    const pause = untilNextMinuteMs(headers);
+    const market = `${this.exchange} ${contract ? 'contract' : 'spot'}`;
+    const used = `${Math.round(share * 100)}% of the request limit is used`;
+    logger.info(`${market} trade backfill pauses for ${Math.ceil(pause / 1000)}s: ${used}`);
+    return Date.now() + pause;
+  }
+
+  // Returns the end of the pause that the request limit calls for, or 0
   private async fill(
     client: ccxt.Exchange,
     gap: QueuedGap,
     emit: (trade: ccxt.Trade) => Promise<void>,
   ): Promise<number> {
     const { symbol, toId } = gap;
-    const contract = symbol.includes(':');
     let pages = 0;
     let pausedUntil = 0;
 
     try {
       await recoverBinanceTrades(client, symbol, gap, async (trades, first, last) => {
-        const headers = client.last_response_headers;
-        const share = usedRequestLimit(contract, headers);
-        if (share >= maxLimitShare) {
-          const pause = untilNextMinuteMs(headers);
-          pausedUntil = Date.now() + pause;
-          const market = `${this.exchange} ${contract ? 'contract' : 'spot'}`;
-          const used = `${Math.round(share * 100)}% of the request limit is used`;
-          logger.info(`${market} trade backfill pauses for ${Math.ceil(pause / 1000)}s: ${used}`);
-        }
+        pausedUntil = this.requestPause(client, symbol);
         await Promise.all(trades.map(emit));
         await this.markStored(gap, trades, first, last);
         await sleep(pageDelay);
@@ -151,7 +183,7 @@ export class TradeBackfill {
       (item) => item.symbol === symbol && item.fromId <= gap.toId && gap.fromId <= item.toId,
     );
     if (!known) {
-      // Newest first: the exchange serves its most recent trades even without a key
+      // Newest first
       this.queue.unshift({ symbol, ...gap, recordedAt });
       return;
     }

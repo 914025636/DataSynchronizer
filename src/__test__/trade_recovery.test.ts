@@ -63,6 +63,25 @@ it('accepts contract IDs that REST omits as non-market trades', async () => {
   expect(client.fetchTrades).toHaveBeenCalledTimes(1);
 });
 
+it.each([
+  ['no trades', []],
+  ['only trades after it', trades(5000, 5001)],
+])('leaves a contract gap open when the exchange returns %s', async (_answer, page) => {
+  const client = { fetchTrades: jest.fn().mockResolvedValueOnce(trades(9000)).mockResolvedValueOnce(page) };
+  const recovered: number[] = [];
+  await expect(recover(client, 'BTC/USDT:USDT', 10, 20, recovered)).rejects.toThrow('does not serve');
+  expect(recovered).toEqual([]);
+});
+
+it('stores the part of a contract gap that the exchange still serves', async () => {
+  const client = { fetchTrades: jest.fn().mockResolvedValueOnce(trades(9000)).mockResolvedValueOnce(trades(5000, 5001, 5003)) };
+  const stored: unknown[] = [];
+  await expect(recoverBinanceTrades(client as never, 'BTC/USDT:USDT', { fromId: 11, toId: 5002 }, async (page, first, last) => {
+    stored.push([page.map(({ id }) => Number(id)), first, last]);
+  })).rejects.toThrow('does not serve');
+  expect(stored).toEqual([[[5000, 5001], 5000, 5002]]);
+});
+
 it('rejects a noncontiguous spot response instead of claiming recovery', async () => {
   const client = { fetchTrades: jest.fn().mockResolvedValue(trades(11, 13)) };
   await expect(recover(client, 'BTC/USDT', 10, 14)).rejects.toThrow('gap unresolved');

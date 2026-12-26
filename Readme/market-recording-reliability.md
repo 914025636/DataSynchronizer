@@ -96,20 +96,29 @@ but no rows.
 
 The three configured Binance markets retain raw trade IDs. When IDs are missing, the
 range is written to .market-outbox/gaps/binance_pending.json before the checkpoint
-moves past it, and live trades continue at once. A background task fills the queue,
-newest gap first, with one page per second: recent raw trades, then paginated
-historical raw trades. Aggregate trades are never substituted. The queue advances
+moves past it, and live trades continue at once. A background task fills the queue
+with one page per second: recent raw trades, then paginated historical raw trades.
+Aggregate trades are never substituted. The queue advances
 after each accepted page, so long gaps neither hold all trades in memory nor restart
 from scratch after a failure. Last persisted IDs are stored in the outbox
 checkpoints directory and survive restarts; an unreadable checkpoint is set aside
 and collection starts live. Initial startup without a checkpoint starts live, not at
 the beginning of exchange history.
 
+Since March 2026 Binance serves contract trades for one month only, so the order of
+the queue decides what can still be filled. Gaps recorded within the last day go first,
+then contract gaps that expire within ten days, the oldest first, and then the others,
+the newest first. Contract gaps that are older than a month are tried once at the end.
+When Binance does not serve their trades, they stay in the queue with the reason and
+"expired": true, and are not requested again. A gap never counts as filled without its
+trades.
+
 Spot IDs must be contiguous before recovery is accepted. USD-M futures streams
 also publish non-market fills ("X": "NA", zero price and quantity) that REST never
 returns: they advance the ID sequence but are not stored, and recovery accepts
 IDs missing inside a page that covers them. Binance trade counts in klines match
-this filtering.
+this filtering. The longest run of such IDs in December 2026 was 9, so when more than
+1000 are missing in a row, the trades are not served and that part stays queued.
 
 Spot historical trades are requested unsigned when BINANCE_API_KEY is absent,
 because Binance serves them without a key. Futures historical trades require
@@ -120,9 +129,9 @@ cover is stored first.
 After an error that retrying cannot fix (missing credentials, unsupported endpoints,
 rejected parameters) the rest of the range stays queued and gets a new chance after a
 restart. Gaps that earlier versions only noted in trade_gaps.jsonl are imported once.
-The monitor reports gaps that are older than six hours. Full coverage still depends on exchange history retention. This
-recovery implementation is Binance-specific; other exchanges retain their
-existing live-only behavior.
+The monitor reports gaps that are older than six hours once a day, and expired gaps
+only when their number changes. This recovery implementation is Binance-specific;
+other exchanges retain their existing live-only behavior.
 
 Binance limits the requests of an address per clock minute, and programs behind the
 same address share that limit. Once half of it is used, the backfill pauses until the

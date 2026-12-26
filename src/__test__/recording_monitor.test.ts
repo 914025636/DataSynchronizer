@@ -159,6 +159,24 @@ describe('RecordingMonitor', () => {
     ].join('\n')));
   });
 
+  it('reports gaps that the exchange no longer serves once, and again when there are more', async () => {
+    const gaps = [1, 2].map((id) => ({
+      symbol: 'BTC/USDT:USDT', fromId: id, toId: id, recordedAt: start - 31 * 24 * hour, reason: 'not served', expired: true,
+    }));
+    mkdirSync(join(directory, 'gaps'));
+    const alerts: string[] = [];
+    for (let time = hour; time < 60 * hour; time += hour) {
+      now = start + time;
+      receiveData();
+      const lost = gaps.slice(0, time < 30 * hour ? 1 : 2);
+      writeFileSync(join(directory, 'gaps', 'binance_pending.json'), JSON.stringify(lost));
+      alerts.push(...(await checkAt(time)));
+    }
+    expect(alerts).toEqual([1, 2].map((count) => (
+      `行情采集异常\n异常：\nbinance 成交缺口 ${count} 段：交易所不再提供这么旧的成交，无法自动补上`
+    )));
+  });
+
   it('keeps checking the rest when one check fails', async () => {
     mockStatfs.mockRejectedValue(new Error('statfs failed'));
     mockFetch.mockRejectedValue(new Error('offline'));

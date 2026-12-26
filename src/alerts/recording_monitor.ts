@@ -157,19 +157,30 @@ export class RecordingMonitor {
   private async checkTradeGaps(): Promise<Finding[]> {
     const directory = tradeGapDirectory();
     const files = existsSync(directory) ? readdirSync(directory).filter((name) => name.endsWith('_pending.json')) : [];
-    return files.map((name) => {
+    const findings = files.map((name): Finding[] => {
       const gaps: QueuedGap[] = JSON.parse(readFileSync(join(directory, name), 'utf8'));
-      const old = gaps.filter(({ recordedAt }) => Date.now() - recordedAt >= maxGapAge);
+      const subject = `${name.replace('_pending.json', '')} 成交缺口`;
+      const old = gaps.filter(({ expired, recordedAt }) => !expired && Date.now() - recordedAt >= maxGapAge);
       const reason = old.find((gap) => gap.reason)?.reason;
-      return {
-        subject: `${name.replace('_pending.json', '')} 成交缺口`,
-        problem:
-          old.length > 0
-            ? `${old.length} 段超过 ${maxGapAge / hour} 小时还没补上${reason ? `（${reason.slice(0, 100)}）` : ''}`
-            : undefined,
-        remindAfter: dayInterval,
-      };
+      const lost = gaps.filter(({ expired }) => expired).length;
+      return [
+        {
+          subject,
+          problem:
+            old.length > 0
+              ? `${old.length} 段超过 ${maxGapAge / hour} 小时还没补上${reason ? `（${reason.slice(0, 100)}）` : ''}`
+              : undefined,
+          remindAfter: dayInterval,
+        },
+        // Nothing can be done about these, so only a change of their number is reported
+        {
+          subject: `${subject} ${lost} 段`,
+          problem: lost > 0 ? '交易所不再提供这么旧的成交，无法自动补上' : undefined,
+          remindAfter: Infinity,
+        },
+      ];
     });
+    return ([] as Finding[]).concat(...findings);
   }
 
   private async checkDisks(): Promise<Finding[]> {

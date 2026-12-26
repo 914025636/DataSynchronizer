@@ -11,11 +11,22 @@ import { logger } from '../logger';
 const trades = (from: number, to: number) =>
   Array.from({ length: to - from + 1 }, (_, index) => ({ id: String(from + index), timestamp: from + index } as never));
 
+const contract = 'BTC/USDT:USDT';
+
 describe('TradeBackfill', () => {
   let directory: string;
   let now: number;
   const pendingFile = () => join(directory, 'binance_pending.json');
   const pending = () => JSON.parse(readFileSync(pendingFile(), 'utf8'));
+  const daysAgo = (days: number) => now - days * 24 * 60 * 60 * 1000;
+  // A gap that an earlier run has recorded
+  const oldGap = (days: number, fromId: number, toId = fromId, symbol = contract) => (
+    { symbol, fromId, toId, fromTimestamp: daysAgo(days), toTimestamp: daysAgo(days) + 1000, recordedAt: daysAgo(days) + 2000 }
+  );
+  const continueWith = (...gaps: unknown[]) => {
+    writeFileSync(pendingFile(), JSON.stringify(gaps));
+    return new TradeBackfill('binance', directory);
+  };
 
   // Runs the loop on a virtual clock until the queue is empty or the time is over
   const run = async (backfill: TradeBackfill, clients: unknown[], symbols = ['BTC/USDT'], seconds = 300) => {
@@ -145,6 +156,84 @@ describe('TradeBackfill', () => {
     expect(emitted).toHaveLength(20002);
     expect(new Set(emitted).size).toBe(20002);
     expect(emitted.indexOf(90500)).toBe(15000);
+  });
+
+  it.each([
+    // The new gap, those that expire within ten days from the oldest on, the others from the newest on, the expired ones
+    [contract, [100, 71, 75, 79, 98, 95, 69, 60]],
+    ['BTC/USDT', [100, 98, 95, 79, 75, 71, 69, 60]],
+  ])('fills the gaps of %s in the order of their urgency', async (symbol, order) => {
+    const backfill = continueWith(...[2, 5, 21, 25, 29, 31, 40].map((days) => oldGap(days, 100 - days, 100 - days, symbol)));
+    await backfill.add(symbol, { fromId: 100, toId: 100 });
+    const client = { fetchTrades: jest.fn().mockResolvedValue(trades(1, 200)) };
+    await expect(run(backfill, [client], [symbol])).resolves.toEqual(order);
+  });
+
+  it.each([
+    ['an error', () => { throw new ccxt.BadRequest('binance {"code":-1130}'); }],
+    ['an error that CCXT does not know', () => { throw new ccxt.ExchangeError('binance {"code":-4999}'); }],
+    ['no trades', () => []],
+    ['only later trades', () => trades(50001, 50500)],
+  ])('keeps a gap that is too old for the exchange and never requests it again after %s', async (_answer, refuse) => {
+    const backfill = continueWith(oldGap(31, 11, 5000), oldGap(40, 6001, 6002));
+    const client = {
+      fetchTrades: jest.fn(async (_symbol, _since, _limit, { fromId }) => {
+        if (!fromId) return trades(90001, 91000);
+        return Number(fromId) === 11 ? refuse() : trades(Number(fromId), Number(fromId) + 499);
+      }),
+    };
+    await expect(run(backfill, [client], [contract])).resolves.toEqual([6001, 6002]);
+    expect(pending()).toEqual([{ ...oldGap(31, 11, 5000), ...pending()[0], fromId: 11, toId: 5000, expired: true, reason: expect.any(String) }]);
+    expect(client.fetchTrades).toHaveBeenCalledTimes(4);
+
+    const restarted = { fetchTrades: jest.fn() };
+    await expect(run(new TradeBackfill('binance', directory), [restarted], [contract])).resolves.toEqual([]);
+    expect(restarted.fetchTrades).not.toHaveBeenCalled();
+  });
+
+  it('fills the part of a gap that has not expired yet', async () => {
+    const backfill = continueWith({ ...oldGap(31, 1001, 4000), toTimestamp: daysAgo(29) });
+    const client = {
+      fetchTrades: jest.fn(async (_symbol, _since, _limit, { fromId }) => {
+        const first = Math.max(Number(fromId), 2500);
+        return fromId ? trades(first, first + 499) : trades(90001, 91000);
+      }),
+    };
+    const emitted = await run(backfill, [client], [contract]);
+    expect(emitted).toEqual(Array.from({ length: 1501 }, (_, index) => 2500 + index));
+    expect(pending()).toMatchObject([{ fromId: 1001, toId: 2499, expired: true }]);
+  });
+
+  it.each([
+    ['a network error', 31, () => { throw new ccxt.RequestTimeout('timed out'); }],
+    ['a wrong answer for recent trades', 3, () => trades(50001, 50500)],
+  ])('tries a gap again after %s', async (_failure, days, fail) => {
+    const answers = [fail, () => trades(11, 510)];
+    const client = {
+      apiKey: 'key',
+      fetchTrades: jest.fn(async (_symbol, _since, _limit, { fromId }) => (fromId ? answers.shift()!() : trades(90001, 91000))),
+    };
+    await expect(run(continueWith(oldGap(days, 11, 12)), [client], [contract])).resolves.toEqual([11, 12]);
+    expect(pending()).toEqual([]);
+  });
+
+  it('leaves half of the request limit to others while the exchange refuses one gap after the other', async () => {
+    const backfill = continueWith(...Array.from({ length: 20 }, (_, index) => oldGap(40, 11 + index * 10)));
+    const used = new Map<number, number>();
+    const client = {
+      last_response_headers: {},
+      fetchTrades: jest.fn(async (_symbol, _since, _limit, { fromId }) => {
+        const minute = Math.floor(now / 60000);
+        used.set(minute, (used.get(minute) || 0) + (fromId ? 200 : 5));
+        client.last_response_headers = { 'X-Mbx-Used-Weight-1m': String(used.get(minute)) };
+        if (fromId) throw new ccxt.BadRequest('binance {"code":-1130}');
+        return trades(90001, 91000);
+      }),
+    };
+    await run(backfill, [client], [contract], 600);
+    expect(pending().every((gap: { expired: boolean }) => gap.expired)).toBe(true);
+    // Six gaps per minute take 1230 of 2400
+    expect([...used.values()]).toEqual([1230, 1230, 1230, 410]);
   });
 
   it('keeps a gap that a retry cannot fill for the next start and continues with the others', async () => {
