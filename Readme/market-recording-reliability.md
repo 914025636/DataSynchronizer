@@ -117,8 +117,8 @@ Spot IDs must be contiguous before recovery is accepted. USD-M futures streams
 also publish non-market fills ("X": "NA", zero price and quantity) that REST never
 returns: they advance the ID sequence but are not stored, and recovery accepts
 IDs missing inside a page that covers them. Binance trade counts in klines match
-this filtering. The longest run of such IDs in December 2026 was 9, so when more than
-1000 are missing in a row, the trades are not served and that part stays queued.
+this filtering. The longest run of such IDs found in December 2026 was 43, so when more
+than 1000 are missing in a row, the trades are not served and that part stays queued.
 
 Spot historical trades are requested unsigned when BINANCE_API_KEY is absent,
 because Binance serves them without a key. Futures historical trades require

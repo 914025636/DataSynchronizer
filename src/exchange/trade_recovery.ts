@@ -45,7 +45,7 @@ const toPage = (trades: ccxt.Trade[], lowerBound?: number): TradePage => {
 
 const covers = (page: TradePage, id: number): boolean => page.lowerBound <= id && id <= page.upperBound;
 
-// REST leaves out the non-market IDs of contract streams. The longest run of them in December 2026 was 9 IDs
+// REST leaves out the non-market IDs of contract streams. The longest run found in December 2026 was 43 IDs
 const maxNonMarketRun = 1000;
 
 // Retrying cannot fix missing credentials, unsupported endpoints or rejected parameters
