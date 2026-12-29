@@ -1,12 +1,15 @@
 type MockClient = {
   config: { options: { fetchMarkets: { types: string[] } } };
   urls: { api: { public: string; ws: { spot: string } } };
+  orderbooks: Record<string, unknown>;
+  fetchRestOrderBookSafe: (symbol: string) => Promise<unknown>;
   close: jest.Mock;
 };
 const mockClients: MockClient[] = [];
 const mockLoadMarkets = jest.fn();
 const mockWatchTrades = jest.fn();
 const mockWatchOrderBook = jest.fn();
+const mockDownload = jest.fn();
 const mockCheckpointSave = jest.fn();
 const mockBackfillAdd = jest.fn();
 const mockBackfillRun = jest.fn();
@@ -18,6 +21,8 @@ jest.mock('ccxt', () => ({ pro: { binance: jest.fn((config) => {
     loadMarkets: () => mockLoadMarkets(client),
     watchTrades: (symbol: string) => mockWatchTrades(symbol, client),
     watchOrderBook: (symbol: string, limit: number) => mockWatchOrderBook(symbol, limit, client),
+    orderbooks: {},
+    fetchRestOrderBookSafe: mockDownload,
     close: jest.fn().mockResolvedValue(undefined),
   };
   mockClients.push(client);
@@ -33,6 +38,7 @@ jest.mock('../logger', () => ({ logger: { info: jest.fn(), warn: jest.fn(), erro
 import { openSocket } from '../exchange/ws_exchanges/ccxt_ws';
 import { Emitter } from '../emitter/emitter';
 import { EMITTER_EVENTS } from '../constants';
+import { logger } from '../logger';
 
 const settle = async () => { for (let index = 0; index < 60; index += 1) await Promise.resolve(); };
 const advance = async (ms: number) => { jest.advanceTimersByTime(ms); await settle(); };
@@ -166,6 +172,97 @@ describe('active CCXT websocket reliability', () => {
       expect(mockClients).toHaveLength(connections + 1);
       const sources = mockWatchOrderBook.mock.calls.map(([, , client]) => client);
       expect(sources.filter((client) => client === mockClients[connections])).toHaveLength(1);
+    } finally { close(); }
+  });
+
+  describe('while it downloads the book again', () => {
+    type Request = { client: MockClient; answer: (book: unknown) => void; fail: (error: Error) => void };
+    let requests: Request[];
+    let books: Map<MockClient, unknown>;
+    const requestOf = (client: MockClient) => requests.filter((request) => request.client === client).pop() as Request;
+    // CCXT has one book for each connection and updates it in place
+    const answer = async (client: MockClient, nonce: number, asks = levels(1000, 990, 1)) => {
+      const book = Object.assign(books.get(client) || { bids: levels(1000, 5000, -1) }, { asks, nonce });
+      books.set(client, book);
+      requestOf(client).answer(book);
+      await settle();
+    };
+
+    beforeEach(() => {
+      requests = [];
+      books = new Map();
+      mockWatchOrderBook.mockImplementation((_symbol, _limit, client) =>
+        new Promise((resolve, reject) => { requests.push({ client, answer: resolve, fail: reject }); }));
+      (logger.error as jest.Mock).mockClear();
+    });
+
+    const startRefresh = async () => {
+      const close = openSocket('binance', ['BTC/USDT:USDT']);
+      await settle();
+      const current = requests[0].client;
+      await answer(current, 1, levels(1000, 101, 1));
+      await answer(current, 2);
+      const next = mockClients[mockClients.length - 1];
+      expect(requestOf(next)).toBeDefined();
+      expect(next).not.toBe(current);
+      return { close, current, next };
+    };
+
+    it('uses the old connection until a change has connected to the new book', async () => {
+      const { close, current, next } = await startRefresh();
+      const updates = jest.fn();
+      Emitter.on(EMITTER_EVENTS.OrderBookUpdate, updates);
+      try {
+        await answer(next, 0);
+        await answer(current, 3);
+        expect(current.close).not.toHaveBeenCalled();
+
+        await answer(next, 4);
+        await answer(current, 4);
+        expect(current.close).toHaveBeenCalledTimes(1);
+        await answer(next, 5);
+        expect(updates.mock.calls.map(([, update]) => update.sequence)).toEqual([3, 4, 5]);
+      } finally { close(); }
+    });
+
+    it('stays with the old connection when no change connects to the new book', async () => {
+      const { close, current, next } = await startRefresh();
+      try {
+        await answer(next, 0);
+        requestOf(next).fail(new Error('orderbook data checksum validation failed'));
+        await settle();
+        expect(next.close).toHaveBeenCalledTimes(1);
+        for (let nonce = 3; nonce < 32; nonce += 1) {
+          await answer(current, nonce);
+          await advance(1000);
+        }
+        expect(current.close).not.toHaveBeenCalled();
+        expect(logger.error).toHaveBeenCalledTimes(1);
+        expect((logger.error as jest.Mock).mock.calls[0][0]).toBe('binance orderbook BTC/USDT:USDT refresh failed');
+
+        // It tries again later
+        const connections = mockClients.length;
+        await advance(1000);
+        await answer(current, 40);
+        expect(mockClients).toHaveLength(connections + 1);
+      } finally { close(); }
+    });
+  });
+
+  it('judges a new book by its downloaded levels, not by single changes beyond them', async () => {
+    const downloaded = { asks: levels(1000, 101, 1), bids: levels(1000, 5000, -1), nonce: 1 };
+    // The price rose before the changes connected; beyond 1100 only the levels are there that changed since
+    const merged = { asks: [...levels(150, 951, 1), ...levels(850, 2000, 10)], bids: downloaded.bids, nonce: 9 };
+    mockDownload.mockResolvedValue(downloaded);
+    mockWatchOrderBook.mockImplementationOnce(async (symbol: string, _limit: number, client: MockClient) => {
+      client.orderbooks[symbol] = Object.assign(merged, { cache: [{ U: 1, u: 9, pu: 0 }] });
+      await client.fetchRestOrderBookSafe(symbol);
+      return merged;
+    });
+    const close = openSocket('binance', ['BTC/USDT:USDT']);
+    try {
+      await settle();
+      expect(mockWatchOrderBook.mock.calls.map(([, , client]) => mockClients.indexOf(client))).toEqual([2, 3, 2]);
     } finally { close(); }
   });
 

@@ -99,7 +99,7 @@ export class MarketStream {
     await sleep(delay);
   }
 
-  // Opens a second connection and switches to it once it delivers, so downloading a new book leaves no hole
+  // Opens a second connection and switches to it once it works, so downloading a new book leaves no hole
   refresh(request: (client: ProExchange) => Promise<unknown>): void {
     if (this.closed || this.refreshing || this.replacement || Date.now() < this.nextRefreshAt) return;
     const client = this.connect(this.routes[this.route]);
@@ -110,7 +110,10 @@ export class MarketStream {
     };
 
     this.refreshing = true;
-    this.withinIdleTimeout(request(client)).then(
+    const update = (): Promise<unknown> => this.withinIdleTimeout(request(client));
+    // The first result can be just the downloaded book; the second one proves that the changes of the stream connect
+    const connected = update().then(update);
+    connected.then(
       () => {
         finish(0);
         if (this.closed) this.drop(client);

@@ -1,5 +1,6 @@
 import * as ccxt from 'ccxt';
 import { configureCcxtTransport, getCcxtProxy } from './ccxt_proxy';
+import { connectDownloads } from './orderbook_download';
 
 export type ProExchange = ccxt.Exchange & {
   watchTrades: (symbol: string) => Promise<ccxt.Trade[]>;
@@ -117,5 +118,6 @@ export const createCcxtClient = (
   if (!client.has.watchTrades || !client.has.watchOrderBook) {
     throw new Error(`${exchange} must support CCXT Pro watchTrades and watchOrderBook`);
   }
+  if (exchange === 'binance') connectDownloads(client);
   return client;
 };

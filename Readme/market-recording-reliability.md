@@ -170,7 +170,14 @@ but no longer than ten minutes at a time, because the address may have changed.
 Binance streams only changes, so levels outside the downloaded book are unknown. The
 producer subscribes to 5000 levels for spot and 1000 for contracts and stores the best
 CCXT_ORDERBOOK_DEPTH of them. Before the stored levels reach the unknown range, it
-downloads a new book over a second connection and then switches to it.
+downloads a new book over a second connection and switches to it once the changes of
+that stream connect to it. If they do not, the old connection stays in use and the
+producer tries again later.
+
+While the price moves fast, Binance can return a book that is seconds older than the
+stream, so that changes in between are missing. The producer then downloads it again on
+the same connection, for up to 15 seconds. The log tells how many downloads it took
+("orderbook connected to its stream after ... downloads").
 
 Rows carry the exchange time of the last merged update in milliseconds. Nothing is
 written while a book receives no updates. Rows written before late December 2026

@@ -13,7 +13,7 @@ export class OrderbookCoverage {
   private bid = -Infinity;
 
   constructor(private readonly depth: number, book: Book) {
-    // Changes merged right after the snapshot already add single levels beyond it, so its far end is not trusted
+    // Changes merged since the download may have pushed levels out at its far end, so that end is not trusted
     const rank = Math.floor(depth * 0.9);
     if (book.asks.length >= rank) this.ask = priceAt(book.asks, rank);
     if (book.bids.length >= rank) this.bid = priceAt(book.bids, rank);

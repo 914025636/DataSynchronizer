@@ -7,6 +7,7 @@ import { sleep } from '../../utils/sleep';
 import { connectionRoutes, createCcxtClient, ProExchange } from '../ccxt_client';
 import { OrderbookCoverage } from '../orderbook_coverage';
 import { calculateIndexedOrderbookDelta, IndexedOrderbookState, OrderbookState } from '../orderbook_delta';
+import { downloadOf } from '../orderbook_download';
 import { TradeBackfill } from '../trade_backfill';
 import { TradeCheckpoint } from '../trade_recovery';
 import { logRecoverableError, MarketStream, retryDelayMs } from './market_stream';
@@ -300,7 +301,7 @@ const openMarkets = (exchangeName: string, symbols: string[], contract: boolean)
           // CCXT keeps updating one object until it downloads the book again
           if (!coverage || orderbook !== downloadedBook) {
             downloadedBook = orderbook;
-            coverage = new OrderbookCoverage(subscribedDepth, orderbook);
+            coverage = new OrderbookCoverage(subscribedDepth, downloadOf(orderbook));
           }
           if (!coverage.covers(orderbook, requiredRank)) stream.refresh(subscribe);
         }

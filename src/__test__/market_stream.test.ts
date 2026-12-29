@@ -31,7 +31,7 @@ describe('MarketStream', () => {
   beforeEach(() => jest.useFakeTimers());
   afterEach(() => { jest.clearAllTimers(); jest.useRealTimers(); });
 
-  it('keeps the old connection until a refreshed one delivers', async () => {
+  it('keeps the old connection until a refreshed one has delivered more than its book', async () => {
     const { connections, connect } = createConnections();
     const stream = new MarketStream('test refresh', connect, routes, 0, 30000);
     const first = stream.next(watch);
@@ -46,12 +46,19 @@ describe('MarketStream', () => {
     await expect(second).resolves.toBe('old 2');
     expect(connections[0].close).not.toHaveBeenCalled();
 
-    connections[1].deliver('new 1');
+    connections[1].deliver('new book');
     await settle();
     const third = stream.next(watch);
+    connections[0].deliver('old 3');
+    await expect(third).resolves.toBe('old 3');
+    expect(connections[0].close).not.toHaveBeenCalled();
+
+    connections[1].deliver('new 1');
+    await settle();
+    const fourth = stream.next(watch);
     expect(connections[0].close).toHaveBeenCalledTimes(1);
     connections[1].deliver('new 2');
-    await expect(third).resolves.toBe('new 2');
+    await expect(fourth).resolves.toBe('new 2');
   });
 
   it('keeps recording when a refresh fails and spaces the attempts out', async () => {
